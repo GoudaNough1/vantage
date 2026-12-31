@@ -27,10 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 	Ok(())
 }
 
-fn run_encoder(
-	path: &'static str,
-	mut encoder: impl VideoEncoder,
-) -> Result<BenchRun, Box<dyn Error>> {
+fn run_encoder(path: &'static str, mut encoder: impl VideoEncoder) -> Result<BenchRun, Box<dyn Error>> {
 	let mut bgra = vec![0; WIDTH as usize * HEIGHT as usize * 4];
 	for pixel in bgra.chunks_exact_mut(4) {
 		pixel.copy_from_slice(&[24, 18, 12, 255]);

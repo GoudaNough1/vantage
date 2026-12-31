@@ -1,20 +1,17 @@
-// Author: Riley @ MHK Consultants
-// Date: 2026-06-25
-// Purpose: Vantage viewer - rung 4 remote input. Render the host stream and forward local mouse and keyboard.
-
-use std::error::Error;
-use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::thread;
 use enigo::agent::Token;
 use enigo::{Axis, Button, Coordinate, Direction, Key as EnigoKey};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use openh264::nal_units;
 use softbuffer::{Context, Surface};
+use std::error::Error;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::thread;
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use vantage_core::{Message, read_message, write_message};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -22,7 +19,6 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
-use vantage_core::{Message, read_message, write_message};
 
 const DEFAULT_HOST: &str = "127.0.0.1:9000";
 const MAX_WINDOW_WIDTH: u32 = 1600;
@@ -55,7 +51,6 @@ struct App {
 	context: Option<Context<Arc<Window>>>,
 	surface: Option<ViewerSurface>,
 	frame: Option<DecodedFrame>,
-	net_started: bool,
 }
 
 impl App {
@@ -71,7 +66,6 @@ impl App {
 			context: None,
 			surface: None,
 			frame: None,
-			net_started: false,
 		}
 	}
 
@@ -87,7 +81,11 @@ impl App {
 		}
 		let x = (position.x * host_w as f64 / size.width as f64).round() as i32;
 		let y = (position.y * host_h as f64 / size.height as f64).round() as i32;
-		Some(Token::MoveMouse(x.clamp(0, host_w as i32 - 1), y.clamp(0, host_h as i32 - 1), Coordinate::Abs))
+		Some(Token::MoveMouse(
+			x.clamp(0, host_w as i32 - 1),
+			y.clamp(0, host_h as i32 - 1),
+			Coordinate::Abs,
+		))
 	}
 
 	fn render(&mut self) -> Result<(), softbuffer::SoftBufferError> {
@@ -157,11 +155,8 @@ impl ApplicationHandler<ViewerEvent> for App {
 		self.context = Some(context);
 		self.surface = Some(surface);
 
-		if !self.net_started {
-			if let Some(input_rx) = self.input_rx.take() {
-				self.net_started = true;
-				start_network(self.host_addr.clone(), self.proxy.clone(), input_rx);
-			}
+		if let Some(input_rx) = self.input_rx.take() {
+			start_network(self.host_addr.clone(), self.proxy.clone(), input_rx);
 		}
 	}
 
@@ -265,10 +260,8 @@ fn map_scroll(delta: MouseScrollDelta) -> Option<Token> {
 	}
 }
 
-// Forward every key as a discrete press or release so modifiers stay held across a combo and held
-// keys repeat. key_without_modifiers gives the unshifted key, so enigo presses a clean virtual key:
-// Key::Unicode of a shifted character encodes the shift state into the vk and breaks on Windows. The
-// host re-applies Shift/Ctrl/Alt from the modifier keys, which are forwarded as their own events.
+// Shift, Ctrl and Alt go over as their own key events, so letters are sent unshifted. enigo gets the
+// key wrong on Windows when it's handed a character that already has Shift applied.
 fn map_key(event: &KeyEvent) -> Option<Token> {
 	let direction = match event.state {
 		ElementState::Pressed => Direction::Press,
@@ -379,7 +372,10 @@ async fn read_frames(
 						let (width, height) = yuv.dimensions();
 						let mut rgb = vec![0u8; width * height * 3];
 						yuv.write_rgb8(&mut rgb);
-						if proxy.send_event(ViewerEvent::Frame(DecodedFrame { width, height, rgb })).is_err() {
+						if proxy
+							.send_event(ViewerEvent::Frame(DecodedFrame { width, height, rgb }))
+							.is_err()
+						{
 							return Ok(());
 						}
 					}

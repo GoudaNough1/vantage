@@ -4,7 +4,6 @@ members = ["vantage-core", "vantage-host", "vantage-viewer"]
 
 [workspace.package]
 edition = "2024"
-authors = ["Riley @ MHK Consultants"]
 
 [workspace.dependencies]
 vantage-core = { path = "vantage-core" }

@@ -1,22 +1,18 @@
-// Author: Riley @ MHK Consultants
-// Date: 2026-06-26
-// Purpose: Vantage host - rung 6 latency pass. Latest-frame-wins capture/encode, skip unchanged, low-latency H.264.
-
+use enigo::agent::{Agent, Token};
+use enigo::{Enigo, Settings};
+use scap::capturer::{Capturer, Options, Resolution};
+use scap::frame::{Frame, FrameType};
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
-use enigo::agent::{Agent, Token};
-use enigo::{Enigo, Settings};
-use scap::capturer::{Capturer, Options, Resolution};
-use scap::frame::{Frame, FrameType};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use vantage_core::{Message, read_message, write_message};
 use vantage_host::encoder::{BgraFrame, create_encoder};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use vantage_core::{Message, read_message, write_message};
 
 const LISTEN_ADDR: &str = "0.0.0.0:9000";
 const WARMUP_FRAMES: usize = 5;
@@ -38,9 +34,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn make_dpi_aware() {
-	// scap captures physical pixels, but enigo maps absolute mouse moves against GetSystemMetrics,
-	// which reports virtualized (scaled) dimensions to a DPI-unaware process. Per-monitor awareness
-	// makes GetSystemMetrics return physical pixels so the two coordinate spaces agree.
+	// scap captures physical pixels. Without this, enigo places the mouse in scaled ones and the cursor drifts.
 	unsafe {
 		SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	}
@@ -54,8 +48,7 @@ struct CapturedFrame {
 	data: Vec<u8>,
 }
 
-// Single slot: capture overwrites with the newest frame, encode takes the latest. Stale frames are
-// dropped here, before encode, so the encoder always works on the freshest capture and never falls behind.
+// Holds only the newest frame. When encoding falls behind, older frames get dropped instead of queued.
 struct Handoff {
 	slot: Mutex<Option<CapturedFrame>>,
 	ready: Condvar,
@@ -209,12 +202,11 @@ fn encode_loop(handoff: &Handoff, tx: &mpsc::Sender<Message>) -> Result<(), Box<
 	let mut encoder = None;
 	let mut last_hash: Option<u64> = None;
 	while let Some(frame) = handoff.take() {
-		if encoder.is_none() {
-			if tx.blocking_send(Message::Hello { width: frame.width, height: frame.height }).is_err() {
-				break;
-			}
-			encoder = Some(create_encoder(frame.width, frame.height, TARGET_FPS));
+		let (width, height) = (frame.width, frame.height);
+		if encoder.is_none() && tx.blocking_send(Message::Hello { width, height }).is_err() {
+			break;
 		}
+		let encoder = encoder.get_or_insert_with(|| create_encoder(width, height, TARGET_FPS));
 
 		let hash = frame_hash(&frame.data);
 		if Some(hash) == last_hash {
@@ -222,15 +214,12 @@ fn encode_loop(handoff: &Handoff, tx: &mpsc::Sender<Message>) -> Result<(), Box<
 		}
 		last_hash = Some(hash);
 
-		let active_encoder = encoder.as_mut().ok_or("encoder missing after initialization")?;
-		let encoded = active_encoder.encode(
-			BgraFrame {
-				width: frame.width,
-				height: frame.height,
-				data: &frame.data,
-			},
-			start.elapsed().as_millis() as u64,
-		)?;
+		let bgra = BgraFrame {
+			width,
+			height,
+			data: &frame.data,
+		};
+		let encoded = encoder.encode(bgra, start.elapsed().as_millis() as u64)?;
 		if !encoded.is_empty() && tx.blocking_send(Message::Frame(encoded)).is_err() {
 			break;
 		}
@@ -239,14 +228,9 @@ fn encode_loop(handoff: &Handoff, tx: &mpsc::Sender<Message>) -> Result<(), Box<
 	Ok(())
 }
 
-// Cheap change detector: FNV-1a over a sampled subset of the BGRA bytes. Catches typing and UI
-// changes; may skip sub-8px deltas, which the next real change re-encodes against the last sent frame.
-fn frame_hash(data: &[u8]) -> u64 {
-	let mut hash: u64 = 0xcbf29ce484222325;
-	let mut i = 0;
-	while i < data.len() {
-		hash = (hash ^ data[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
-		i += 32;
-	}
-	hash
+// FNV-1a over every eighth pixel. A change smaller than that can wait for the next one.
+fn frame_hash(bgra: &[u8]) -> u64 {
+	bgra.iter().step_by(32).fold(0xcbf29ce484222325, |hash, &byte| {
+		(hash ^ byte as u64).wrapping_mul(0x100000001b3)
+	})
 }
