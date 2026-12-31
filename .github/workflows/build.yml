@@ -16,3 +16,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo run --release --locked -p vantage-host --bin encode_bench
+      - run: cargo build --release --locked -p vantage-host -p vantage-viewer
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_DIR: portable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vantage
+          path: |
+            portable/release/vantage-host.exe
+            portable/release/vantage-viewer.exe
