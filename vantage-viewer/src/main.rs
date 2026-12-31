@@ -5,13 +5,14 @@ use openh264::formats::YUVSource;
 use openh264::nal_units;
 use softbuffer::{Context, Surface};
 use std::error::Error;
+use std::io::{ErrorKind, Write};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::thread;
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use vantage_core::{Message, read_message, write_message};
+use vantage_core::{Message, PairingKey, SecureReader, connect};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -43,6 +44,7 @@ type ViewerSurface = Surface<Arc<Window>, Arc<Window>>;
 
 struct App {
 	host_addr: String,
+	key: PairingKey,
 	proxy: EventLoopProxy<ViewerEvent>,
 	input_tx: UnboundedSender<Token>,
 	input_rx: Option<UnboundedReceiver<Token>>,
@@ -54,10 +56,11 @@ struct App {
 }
 
 impl App {
-	fn new(host_addr: String, proxy: EventLoopProxy<ViewerEvent>) -> Self {
+	fn new(host_addr: String, key: PairingKey, proxy: EventLoopProxy<ViewerEvent>) -> Self {
 		let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
 		Self {
 			host_addr,
+			key,
 			proxy,
 			input_tx,
 			input_rx: Some(input_rx),
@@ -156,7 +159,7 @@ impl ApplicationHandler<ViewerEvent> for App {
 		self.surface = Some(surface);
 
 		if let Some(input_rx) = self.input_rx.take() {
-			start_network(self.host_addr.clone(), self.proxy.clone(), input_rx);
+			start_network(self.host_addr.clone(), self.key.clone(), self.proxy.clone(), input_rx);
 		}
 	}
 
@@ -315,7 +318,12 @@ fn named_key(named: NamedKey) -> Option<EnigoKey> {
 
 // === Network and decode ===
 
-fn start_network(host_addr: String, proxy: EventLoopProxy<ViewerEvent>, input_rx: UnboundedReceiver<Token>) {
+fn start_network(
+	host_addr: String,
+	key: PairingKey,
+	proxy: EventLoopProxy<ViewerEvent>,
+	input_rx: UnboundedReceiver<Token>,
+) {
 	thread::spawn(move || {
 		let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
 			Ok(runtime) => runtime,
@@ -325,7 +333,7 @@ fn start_network(host_addr: String, proxy: EventLoopProxy<ViewerEvent>, input_rx
 			}
 		};
 		runtime.block_on(async {
-			if let Err(e) = network_loop(&host_addr, &proxy, input_rx).await {
+			if let Err(e) = network_loop(&host_addr, &key, &proxy, input_rx).await {
 				let _ = proxy.send_event(ViewerEvent::Disconnected(e.to_string()));
 			}
 		});
@@ -334,33 +342,42 @@ fn start_network(host_addr: String, proxy: EventLoopProxy<ViewerEvent>, input_rx
 
 async fn network_loop(
 	host_addr: &str,
+	key: &PairingKey,
 	proxy: &EventLoopProxy<ViewerEvent>,
 	mut input_rx: UnboundedReceiver<Token>,
 ) -> Result<(), Box<dyn Error>> {
 	let stream = TcpStream::connect(host_addr).await?;
-	let (mut read_half, mut write_half) = stream.into_split();
+	stream.set_nodelay(true)?;
+	let (read_half, write_half) = stream.into_split();
+	let (mut host_output, mut host_input) = connect(read_half, write_half, key).await.map_err(|e| match e.kind() {
+		ErrorKind::TimedOut => "the host didn't answer. Is it an older version of Vantage?".to_string(),
+		_ => format!("the host turned this PC away ({e}). To type the pairing code again, add --pair"),
+	})?;
+	if let Err(e) = key.save(host_addr) {
+		eprintln!("vantage-viewer: couldn't save the pairing code, so you'll need it again next time: {e}");
+	}
 
 	let writer = tokio::spawn(async move {
 		while let Some(token) = input_rx.recv().await {
-			if write_message(&mut write_half, &Message::Input(token)).await.is_err() {
+			if host_input.send(&Message::Input(token)).await.is_err() {
 				break;
 			}
 		}
 	});
 
 	let mut decoder = Decoder::new()?;
-	let result = read_frames(&mut read_half, proxy, &mut decoder).await;
+	let result = read_frames(&mut host_output, proxy, &mut decoder).await;
 	writer.abort();
 	result
 }
 
 async fn read_frames(
-	read_half: &mut OwnedReadHalf,
+	host_output: &mut SecureReader<OwnedReadHalf>,
 	proxy: &EventLoopProxy<ViewerEvent>,
 	decoder: &mut Decoder,
 ) -> Result<(), Box<dyn Error>> {
 	loop {
-		match read_message(read_half).await? {
+		match host_output.receive().await? {
 			Message::Hello { width, height } => {
 				if proxy.send_event(ViewerEvent::Connected { width, height }).is_err() {
 					return Ok(());
@@ -386,14 +403,45 @@ async fn read_frames(
 	}
 }
 
+fn ask_for_code() -> Result<PairingKey, Box<dyn Error>> {
+	loop {
+		print!("Pairing code from the other PC: ");
+		std::io::stdout().flush()?;
+		let mut code = String::new();
+		if std::io::stdin().read_line(&mut code)? == 0 {
+			return Err("no pairing code given".into());
+		}
+		match PairingKey::from_code(&code) {
+			Some(key) => return Ok(key),
+			None => println!("That isn't a whole code. It's 52 letters and numbers, and the dashes don't matter."),
+		}
+	}
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
-	let host_addr = std::env::args().nth(1).unwrap_or_else(|| DEFAULT_HOST.to_string());
+	let mut host_addr = DEFAULT_HOST.to_string();
+	let mut pair_again = false;
+	for arg in std::env::args().skip(1) {
+		match arg.as_str() {
+			"--pair" => pair_again = true,
+			_ => host_addr = arg,
+		}
+	}
+	let saved = if pair_again {
+		None
+	} else {
+		PairingKey::load(&host_addr)?
+	};
+	let key = match saved {
+		Some(key) => key,
+		None => ask_for_code()?,
+	};
 	println!("vantage-viewer: connecting to {host_addr}");
 
 	let event_loop = EventLoop::<ViewerEvent>::with_user_event().build()?;
 	event_loop.set_control_flow(ControlFlow::Wait);
 	let proxy = event_loop.create_proxy();
-	let mut app = App::new(host_addr, proxy);
+	let mut app = App::new(host_addr, key, proxy);
 	event_loop.run_app(&mut app)?;
 	Ok(())
 }

@@ -8,6 +8,8 @@ edition = "2024"
 [workspace.dependencies]
 vantage-core = { path = "vantage-core" }
 serde = { version = "1", features = ["derive"] }
+snow = "0.10.3"
+data-encoding = "2"
 bincode = { version = "2", features = ["serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 enigo = { version = "0.6.1", default-features = false, features = ["serde"] }

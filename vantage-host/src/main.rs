@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use vantage_core::{Message, read_message, write_message};
+use vantage_core::{Message, PairingKey, accept};
 use vantage_host::encoder::{BgraFrame, create_encoder};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
@@ -22,15 +22,30 @@ const TARGET_FPS: u32 = 30;
 async fn main() -> Result<(), Box<dyn Error>> {
 	make_dpi_aware();
 
+	let key = pairing_key(std::env::args().any(|arg| arg == "--new-code"))?;
+	println!("vantage-host: pairing code {}", key.code());
+
 	let listener = TcpListener::bind(LISTEN_ADDR).await?;
 	println!("vantage-host: listening on {LISTEN_ADDR}, waiting for a viewer...");
 
 	loop {
 		let (socket, peer) = listener.accept().await?;
 		println!("vantage-host: viewer connected from {peer}");
-		serve_viewer(socket).await;
+		if let Err(e) = serve_viewer(socket, &key).await {
+			eprintln!("vantage-host: turned {peer} away: {e}");
+			continue;
+		}
 		println!("vantage-host: viewer gone, waiting for the next one...");
 	}
+}
+
+fn pairing_key(replace: bool) -> std::io::Result<PairingKey> {
+	if !replace && let Some(key) = PairingKey::load("host")? {
+		return Ok(key);
+	}
+	let key = PairingKey::generate()?;
+	key.save("host")?;
+	Ok(key)
 }
 
 fn make_dpi_aware() {
@@ -92,8 +107,11 @@ impl Handoff {
 	}
 }
 
-async fn serve_viewer(socket: TcpStream) {
-	let (mut read_half, mut write_half) = socket.into_split();
+async fn serve_viewer(socket: TcpStream, key: &PairingKey) -> std::io::Result<()> {
+	socket.set_nodelay(true)?;
+	let (read_half, write_half) = socket.into_split();
+	let (mut viewer_input, mut viewer_output) = accept(read_half, write_half, key).await?;
+	println!("vantage-host: pairing code matched, sharing the screen");
 
 	let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(2);
 	let handoff = Arc::new(Handoff::new());
@@ -119,7 +137,7 @@ async fn serve_viewer(socket: TcpStream) {
 
 	let reader = tokio::spawn(async move {
 		loop {
-			match read_message(&mut read_half).await {
+			match viewer_input.receive().await {
 				Ok(Message::Input(token)) => {
 					if input_tx.send(token).is_err() {
 						break;
@@ -132,7 +150,7 @@ async fn serve_viewer(socket: TcpStream) {
 	});
 
 	while let Some(message) = frame_rx.recv().await {
-		if write_message(&mut write_half, &message).await.is_err() {
+		if viewer_output.send(&message).await.is_err() {
 			break;
 		}
 	}
@@ -144,6 +162,7 @@ async fn serve_viewer(socket: TcpStream) {
 	let _ = capture.join();
 	let _ = encode.join();
 	let _ = injector.join();
+	Ok(())
 }
 
 fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Token>) {

@@ -2,7 +2,7 @@
 
 A remote desktop tool for Windows, written from scratch in Rust. One PC shares its screen, and another one shows it in a window and controls its mouse and keyboard. I'm building it because I want to get to my own machines from anywhere without going through somebody else's service, and because I wanted to know how remote desktop works underneath.
 
-> **There's no password and no encryption yet.** While the host is running, anybody who can reach port 9000 can see and control that PC. Only run it on a network you trust, close it when you're done, and never forward that port to the internet. Pairing and encryption are what I'm working on next.
+Everything between the two PCs is encrypted, and the viewer needs the host's pairing code to get in. It's a hobby project and nobody else has checked the security, so keep it on your own network and don't open its port to the internet.
 
 ## Running it
 
@@ -14,7 +14,7 @@ On the PC you want to control:
 cargo run --release -p vantage-host --bin vantage-host
 ```
 
-Windows may ask about the firewall the first time. Allow private networks only.
+It shows a pairing code, which stays the same each time you start it. To get a new one, which locks out every PC you've paired, add `-- --new-code`. Windows may ask about the firewall the first time. Allow private networks only.
 
 On the PC you're sitting at:
 
@@ -22,7 +22,7 @@ On the PC you're sitting at:
 cargo run --release -p vantage-viewer -- 192.168.1.20:9000
 ```
 
-Use the other PC's address there. Closing the window disconnects, and the host goes back to waiting. It takes one viewer at a time.
+Use the other PC's address there. It asks for the pairing code the first time and remembers it after that. If the code changes, add `--pair` to type it again. Closing the window disconnects, and the host goes back to waiting. It takes one viewer at a time.
 
 Try it with two PCs. If both halves run on the same one, moving the mouse moves the cursor onto the viewer window, which moves the mouse again.
 
@@ -30,13 +30,13 @@ Try it with two PCs. If both halves run on the same one, moving the mouse moves 
 
 1. The host captures the screen with [scap](https://crates.io/crates/scap). If encoding can't keep up, old frames get dropped so you always see the newest one.
 2. Frames that haven't changed are skipped. The rest go to the graphics card's H.264 encoder through Media Foundation, or to [openh264](https://crates.io/crates/openh264) if there isn't one.
-3. Everything travels over one TCP connection as length-prefixed messages.
+3. Everything travels over one TCP connection, encrypted with the [Noise protocol](https://noiseprotocol.org) through [snow](https://crates.io/crates/snow). The pairing code is a random 256-bit key, and every connection also makes a fresh one of its own.
 4. The viewer decodes with openh264 and draws with winit and softbuffer.
 5. Mouse and keyboard events go back the other way, and the host plays them with [enigo](https://crates.io/crates/enigo).
 
 | Folder | What's in it |
 |---|---|
-| `vantage-core` | The messages both sides speak |
+| `vantage-core` | Pairing, encryption and the messages both sides speak |
 | `vantage-host` | Capture, encoding and input on the PC being controlled |
 | `vantage-viewer` | The window on the PC you're using |
 
@@ -52,7 +52,7 @@ I build this one step at a time and try each step on real PCs before starting th
 - [x] Cut the delay on the host from about 2 seconds to about 20 ms
 - [x] Speed up the color conversion
 - [x] Encode on the graphics card
-- [ ] Pairing code and encryption
+- [ ] Pairing code and encryption (built, not tried on two PCs yet)
 - [ ] Connect over the internet with WebRTC
 - [ ] Use it from a phone
 
