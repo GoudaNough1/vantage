@@ -29,8 +29,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 fn run_encoder(path: &'static str, mut encoder: impl VideoEncoder) -> Result<BenchRun, Box<dyn Error>> {
 	let mut bgra = vec![0; WIDTH as usize * HEIGHT as usize * 4];
-	for pixel in bgra.chunks_exact_mut(4) {
-		pixel.copy_from_slice(&[24, 18, 12, 255]);
+	for pixel in bgra.as_chunks_mut::<4>().0 {
+		*pixel = [24, 18, 12, 255];
 	}
 	let mut durations = Vec::with_capacity(FRAME_COUNT);
 	let mut bitstream = Vec::new();

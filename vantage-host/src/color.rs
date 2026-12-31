@@ -1,5 +1,5 @@
 pub fn bgra_to_rgb(bgra: &[u8], rgb: &mut [u8]) {
-	for (src, dst) in bgra.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+	for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(rgb.as_chunks_mut::<3>().0) {
 		dst[0] = src[2];
 		dst[1] = src[1];
 		dst[2] = src[0];
