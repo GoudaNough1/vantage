@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#16202a">
+<title>Vantage</title>
+<link rel="manifest" href="manifest.json" crossorigin="use-credentials">
+<link rel="icon" href="icon.svg">
+<style>
+:root { color-scheme: dark; --night: #16202a; --panel: #213140; --line: #3a4f60; --text: #e6edf0; --soft: #a9bac4; --sun: #e8b25c; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; background: var(--night); color: var(--text); font: 1.0625rem/1.5 system-ui, sans-serif; overscroll-behavior: none; }
+button, .button, textarea { font: inherit; color: inherit; }
+button, .button { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 0 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); text-decoration: none; touch-action: manipulation; cursor: pointer; }
+button:disabled { color: var(--soft); cursor: default; }
+button:focus-visible, a:focus-visible, summary:focus-visible { outline: 3px solid var(--sun); outline-offset: 2px; }
+.main { background: var(--sun); border-color: var(--sun); color: #16202a; font-weight: 600; }
+.plain { min-height: 44px; border-color: transparent; background: none; color: var(--soft); text-decoration: underline; }
+#home { max-width: 34rem; margin: 0 auto; padding: max(32px, env(safe-area-inset-top)) 20px 32px; }
+h1 { margin: 0 0 24px; font-size: 1.75rem; line-height: 1.2; }
+h2 { margin: 0 0 8px; font-size: 1.25rem; line-height: 1.3; }
+p { margin: 0 0 12px; }
+ul { margin: 0; padding: 0; list-style: none; }
+ol { margin: 0 0 16px; padding-left: 1.25rem; }
+li { overflow-wrap: anywhere; }
+.soft { color: var(--soft); }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#pcs .open { display: flex; justify-content: space-between; gap: 16px; width: 100%; min-height: 72px; margin-bottom: 8px; text-align: left; font-size: 1.25rem; font-weight: 600; }
+#pcs .open span { font-size: 1rem; font-weight: 400; color: var(--soft); white-space: nowrap; }
+#pcs .open .ready { color: var(--sun); }
+.card { margin: 0 0 24px; padding: 20px; border: 1px solid var(--line); border-radius: 8px; }
+#problem { padding: 12px 16px; border-left: 4px solid var(--sun); background: var(--panel); }
+#number { font-size: 2.5rem; font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
+details { margin-top: 24px; border-top: 1px solid var(--line); }
+summary { padding: 14px 0; cursor: pointer; }
+details li { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+#session { display: flex; flex-direction: column; height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+#stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; background: #0b1117; }
+#screen { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+#status { position: absolute; inset: 0; display: grid; place-content: center; margin: 0; padding: 24px; text-align: center; }
+#keys { display: flex; gap: 6px; padding: 6px; overflow-x: auto; background: var(--night); }
+#keys button { flex: none; padding: 0 14px; }
+#keys button[aria-pressed="true"] { background: var(--sun); border-color: var(--sun); color: #16202a; }
+#typing { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
+</style>
+</head>
+<body>
+<main id="home">
+	<h1>Vantage</h1>
+	<p id="problem" role="alert" hidden></p>
+	<p id="loading" class="soft">Starting up. This can take a few seconds.</p>
+
+	<section id="signed-out" hidden>
+		<p id="welcome">Your own PCs, from anywhere.</p>
+		<a class="button main" href="/signin">Sign in with Microsoft</a>
+	</section>
+
+	<section id="setup" class="card" hidden>
+		<h2 id="setup-title"></h2>
+		<p>After this it stays on your list and starts with Windows. Only add it if you just opened Vantage on that PC.</p>
+		<div class="row">
+			<button id="setup-yes" class="main">Add it</button>
+			<button id="setup-no">Not now</button>
+		</div>
+	</section>
+
+	<section id="check" class="card" aria-live="polite" hidden>
+		<h2 id="check-title"></h2>
+		<p id="check-text"></p>
+		<p id="number" hidden></p>
+		<div class="row">
+			<button id="check-yes" class="main" hidden>Yes, same number</button>
+			<button id="check-no">Cancel</button>
+		</div>
+	</section>
+
+	<ul id="joining"></ul>
+
+	<section id="list" hidden>
+		<ul id="pcs"></ul>
+		<section id="add" hidden>
+			<h2>Add a PC</h2>
+			<ol>
+				<li>On the PC you want to control, open this page and download Vantage.</li>
+				<li>Open the download. It brings you back here to add it.</li>
+			</ol>
+			<a class="button main" href="/Vantage.exe">Download for Windows</a>
+		</section>
+		<details>
+			<summary>PCs and devices</summary>
+			<ul id="known"></ul>
+			<div class="row">
+				<button id="add-another" class="plain">Add another PC</button>
+				<button id="signout" class="plain">Sign out</button>
+				<button id="reset" class="plain">Start over</button>
+			</div>
+		</details>
+	</section>
+</main>
+<div id="session" hidden>
+	<div id="stage">
+		<canvas id="screen"></canvas>
+		<p id="status" role="status"></p>
+	</div>
+	<div id="keys" role="toolbar" aria-label="Controls">
+		<button data-do="leave">Close</button>
+		<button data-do="keyboard">Keyboard</button>
+		<button data-do="screen" hidden></button>
+		<button data-do="drag" aria-pressed="false">Drag</button>
+		<button data-do="fit">Fit</button>
+		<button data-hold="Control" aria-pressed="false">Ctrl</button>
+		<button data-hold="Alt" aria-pressed="false">Alt</button>
+		<button data-hold="Shift" aria-pressed="false">Shift</button>
+		<button data-key="Meta">Win</button>
+		<button data-key="Escape">Esc</button>
+		<button data-key="Tab">Tab</button>
+		<button data-key="Delete">Del</button>
+		<button data-key="ArrowLeft" aria-label="Left arrow">&larr;</button>
+		<button data-key="ArrowUp" aria-label="Up arrow">&uarr;</button>
+		<button data-key="ArrowDown" aria-label="Down arrow">&darr;</button>
+		<button data-key="ArrowRight" aria-label="Right arrow">&rarr;</button>
+	</div>
+	<textarea id="typing" aria-label="Type on the other PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

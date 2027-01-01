@@ -1,13 +1,19 @@
 [workspace]
 resolver = "3"
-members = ["vantage-core", "vantage-host", "vantage-viewer"]
+members = ["vantage-agent", "vantage-core", "vantage-host", "vantage-relay", "vantage-viewer"]
 
 [workspace.package]
 edition = "2024"
 
 [workspace.dependencies]
+vantage-agent = { path = "vantage-agent" }
 vantage-core = { path = "vantage-core" }
 serde = { version = "1", features = ["derive"] }
+snow = "0.10.3"
+data-encoding = "2"
 bincode = { version = "2", features = ["serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 enigo = { version = "0.6.1", default-features = false, features = ["serde"] }

@@ -5,23 +5,25 @@ use openh264::formats::YUVSource;
 use openh264::nal_units;
 use softbuffer::{Context, Surface};
 use std::error::Error;
+use std::io::{ErrorKind, Write};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::thread;
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use vantage_core::{Message, read_message, write_message};
+use vantage_core::{Message, PairingKey, SecureReader, connect, hold_window_open};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
-const DEFAULT_HOST: &str = "127.0.0.1:9000";
-const MAX_WINDOW_WIDTH: u32 = 1600;
+const PORT: u16 = 9000;
+// How much of this PC's screen the window can take, which leaves room for the taskbar and title bar.
+const SCREEN_SHARE: f64 = 0.85;
 
 // === Cross-thread events ===
 
@@ -43,6 +45,7 @@ type ViewerSurface = Surface<Arc<Window>, Arc<Window>>;
 
 struct App {
 	host_addr: String,
+	key: PairingKey,
 	proxy: EventLoopProxy<ViewerEvent>,
 	input_tx: UnboundedSender<Token>,
 	input_rx: Option<UnboundedReceiver<Token>>,
@@ -51,13 +54,15 @@ struct App {
 	context: Option<Context<Arc<Window>>>,
 	surface: Option<ViewerSurface>,
 	frame: Option<DecodedFrame>,
+	disconnected: Option<String>,
 }
 
 impl App {
-	fn new(host_addr: String, proxy: EventLoopProxy<ViewerEvent>) -> Self {
+	fn new(host_addr: String, key: PairingKey, proxy: EventLoopProxy<ViewerEvent>) -> Self {
 		let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
 		Self {
 			host_addr,
+			key,
 			proxy,
 			input_tx,
 			input_rx: Some(input_rx),
@@ -66,6 +71,7 @@ impl App {
 			context: None,
 			surface: None,
 			frame: None,
+			disconnected: None,
 		}
 	}
 
@@ -156,7 +162,7 @@ impl ApplicationHandler<ViewerEvent> for App {
 		self.surface = Some(surface);
 
 		if let Some(input_rx) = self.input_rx.take() {
-			start_network(self.host_addr.clone(), self.proxy.clone(), input_rx);
+			start_network(self.host_addr.clone(), self.key.clone(), self.proxy.clone(), input_rx);
 		}
 	}
 
@@ -166,7 +172,10 @@ impl ApplicationHandler<ViewerEvent> for App {
 				println!("vantage-viewer: connected, host is {width}x{height}");
 				self.host_size = Some((width, height));
 				if let Some(window) = &self.window {
-					let _ = window.request_inner_size(fit_window(width, height));
+					let screen = window
+						.current_monitor()
+						.map_or(PhysicalSize::new(1280, 720), |monitor| monitor.size());
+					let _ = window.request_inner_size(fit_window(width, height, screen));
 				}
 			}
 			ViewerEvent::Frame(frame) => {
@@ -176,7 +185,7 @@ impl ApplicationHandler<ViewerEvent> for App {
 				}
 			}
 			ViewerEvent::Disconnected(reason) => {
-				eprintln!("vantage-viewer: disconnected: {reason}");
+				self.disconnected = Some(reason);
 				event_loop.exit();
 			}
 		}
@@ -220,12 +229,13 @@ impl ApplicationHandler<ViewerEvent> for App {
 	}
 }
 
-fn fit_window(width: u32, height: u32) -> LogicalSize<f64> {
-	if width <= MAX_WINDOW_WIDTH {
-		return LogicalSize::new(width as f64, height as f64);
-	}
-	let scale = MAX_WINDOW_WIDTH as f64 / width as f64;
-	LogicalSize::new(MAX_WINDOW_WIDTH as f64, (height as f64 * scale).round())
+// Full size if it fits, or smaller in the same shape.
+fn fit_window(width: u32, height: u32, screen: PhysicalSize<u32>) -> PhysicalSize<u32> {
+	let (width, height) = (width as f64, height as f64);
+	let scale = (screen.width as f64 * SCREEN_SHARE / width)
+		.min(screen.height as f64 * SCREEN_SHARE / height)
+		.min(1.0);
+	PhysicalSize::new((width * scale).round() as u32, (height * scale).round() as u32)
 }
 
 // === Input mapping (winit -> enigo tokens) ===
@@ -315,7 +325,12 @@ fn named_key(named: NamedKey) -> Option<EnigoKey> {
 
 // === Network and decode ===
 
-fn start_network(host_addr: String, proxy: EventLoopProxy<ViewerEvent>, input_rx: UnboundedReceiver<Token>) {
+fn start_network(
+	host_addr: String,
+	key: PairingKey,
+	proxy: EventLoopProxy<ViewerEvent>,
+	input_rx: UnboundedReceiver<Token>,
+) {
 	thread::spawn(move || {
 		let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
 			Ok(runtime) => runtime,
@@ -325,7 +340,7 @@ fn start_network(host_addr: String, proxy: EventLoopProxy<ViewerEvent>, input_rx
 			}
 		};
 		runtime.block_on(async {
-			if let Err(e) = network_loop(&host_addr, &proxy, input_rx).await {
+			if let Err(e) = network_loop(&host_addr, &key, &proxy, input_rx).await {
 				let _ = proxy.send_event(ViewerEvent::Disconnected(e.to_string()));
 			}
 		});
@@ -334,33 +349,42 @@ fn start_network(host_addr: String, proxy: EventLoopProxy<ViewerEvent>, input_rx
 
 async fn network_loop(
 	host_addr: &str,
+	key: &PairingKey,
 	proxy: &EventLoopProxy<ViewerEvent>,
 	mut input_rx: UnboundedReceiver<Token>,
 ) -> Result<(), Box<dyn Error>> {
 	let stream = TcpStream::connect(host_addr).await?;
-	let (mut read_half, mut write_half) = stream.into_split();
+	stream.set_nodelay(true)?;
+	let (read_half, write_half) = stream.into_split();
+	let (mut host_output, mut host_input) = connect(read_half, write_half, key).await.map_err(|e| match e.kind() {
+		ErrorKind::TimedOut => "the host didn't answer. Is it an older version of Vantage?".to_string(),
+		_ => format!("the host turned this PC away ({e}). To type the pairing code again, add --pair"),
+	})?;
+	if let Err(e) = key.save(host_addr) {
+		eprintln!("vantage-viewer: couldn't save the pairing code, so you'll need it again next time: {e}");
+	}
 
 	let writer = tokio::spawn(async move {
 		while let Some(token) = input_rx.recv().await {
-			if write_message(&mut write_half, &Message::Input(token)).await.is_err() {
+			if host_input.send(&Message::Input(token)).await.is_err() {
 				break;
 			}
 		}
 	});
 
 	let mut decoder = Decoder::new()?;
-	let result = read_frames(&mut read_half, proxy, &mut decoder).await;
+	let result = read_frames(&mut host_output, proxy, &mut decoder).await;
 	writer.abort();
 	result
 }
 
 async fn read_frames(
-	read_half: &mut OwnedReadHalf,
+	host_output: &mut SecureReader<OwnedReadHalf>,
 	proxy: &EventLoopProxy<ViewerEvent>,
 	decoder: &mut Decoder,
 ) -> Result<(), Box<dyn Error>> {
 	loop {
-		match read_message(read_half).await? {
+		match host_output.receive().await? {
 			Message::Hello { width, height } => {
 				if proxy.send_event(ViewerEvent::Connected { width, height }).is_err() {
 					return Ok(());
@@ -381,19 +405,95 @@ async fn read_frames(
 					}
 				}
 			}
-			Message::Input(_) => {}
+			_ => {}
 		}
 	}
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-	let host_addr = std::env::args().nth(1).unwrap_or_else(|| DEFAULT_HOST.to_string());
+fn ask(question: &str) -> Result<String, Box<dyn Error>> {
+	print!("{question}: ");
+	std::io::stdout().flush()?;
+	let mut answer = String::new();
+	if std::io::stdin().read_line(&mut answer)? == 0 {
+		return Err("nothing was typed in".into());
+	}
+	Ok(answer.trim().to_string())
+}
+
+fn with_port(address: &str) -> String {
+	if address.contains(':') {
+		address.to_string()
+	} else {
+		format!("{address}:{PORT}")
+	}
+}
+
+fn ask_for_code() -> Result<PairingKey, Box<dyn Error>> {
+	loop {
+		let code = ask("Pairing code from the other PC")?;
+		match PairingKey::from_code(&code) {
+			Some(key) => return Ok(key),
+			None => println!("That isn't a whole code. It's 52 letters and numbers, and the dashes don't matter."),
+		}
+	}
+}
+
+fn main() {
+	if let Err(e) = run() {
+		eprintln!("vantage-viewer: {e}");
+		hold_window_open();
+	}
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+	let mut address = None;
+	let mut pair_again = false;
+	for arg in std::env::args().skip(1) {
+		match arg.as_str() {
+			"--pair" => pair_again = true,
+			_ => address = Some(arg),
+		}
+	}
+	let host_addr = with_port(&match address {
+		Some(address) => address,
+		None => ask("Address of the other PC")?,
+	});
+	let saved = if pair_again {
+		None
+	} else {
+		PairingKey::load(&host_addr)?
+	};
+	let key = match saved {
+		Some(key) => key,
+		None => ask_for_code()?,
+	};
 	println!("vantage-viewer: connecting to {host_addr}");
 
 	let event_loop = EventLoop::<ViewerEvent>::with_user_event().build()?;
 	event_loop.set_control_flow(ControlFlow::Wait);
 	let proxy = event_loop.create_proxy();
-	let mut app = App::new(host_addr, proxy);
+	let mut app = App::new(host_addr, key, proxy);
 	event_loop.run_app(&mut app)?;
-	Ok(())
+	match app.disconnected {
+		Some(reason) => Err(format!("disconnected: {reason}").into()),
+		None => Ok(()),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn window_fits_a_smaller_screen() {
+		let laptop = PhysicalSize::new(1920, 1200);
+		assert_eq!(fit_window(2560, 1440, laptop), PhysicalSize::new(1632, 918));
+		assert_eq!(fit_window(1280, 720, laptop), PhysicalSize::new(1280, 720));
+	}
+
+	#[test]
+	fn adds_the_port_only_when_it_is_missing() {
+		assert_eq!(with_port("192.168.1.20"), "192.168.1.20:9000");
+		assert_eq!(with_port("192.168.1.20:9100"), "192.168.1.20:9100");
+	}
 }

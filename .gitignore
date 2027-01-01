@@ -3,3 +3,6 @@
 # Old test captures with real screen content in them
 /vantage-host/capture_test.png
 /vantage-host/encode_test.h264
+
+# Made by npm run build in vantage-relay/web
+/vantage-relay/page/app.js

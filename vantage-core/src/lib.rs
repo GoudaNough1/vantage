@@ -1,72 +1,96 @@
+mod pairing;
+mod ring;
+mod secure;
+mod socket;
+
+pub use pairing::{PairingKey, data_folder};
+pub use ring::{Ring, ask_to_join, let_in};
+pub use secure::{SecureReader, SecureWriter, accept, connect};
+pub use socket::{Socket, bridge, expect, open};
+
 use enigo::agent::Token;
 use serde::{Deserialize, Serialize};
-use std::io::{Error, ErrorKind};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-
-// === Protocol ===
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Message {
-	Hello { width: u32, height: u32 },
+	Hello {
+		width: u32,
+		height: u32,
+	},
 	Frame(Vec<u8>),
 	Input(Token),
+	/// A key by name, from the website. enigo numbers its own keys differently on every system.
+	Key {
+		name: String,
+		down: bool,
+	},
+	/// How many screens the PC has, and which one is being sent.
+	Screens {
+		count: u32,
+		showing: u32,
+	},
+	Show(u32),
+	/// Scrolling in Windows' own units, 120 to a notch. Down and right are positive.
+	Wheel {
+		x: i32,
+		y: i32,
+	},
+	/// Sent first by a PC that understands Wheel. An older one would hang up on it.
+	SmoothScroll,
 }
 
-// The other side picks the length, so cap it. A 4K keyframe is only a few megabytes.
-const MAX_MESSAGE: usize = 32 * 1024 * 1024;
-
-fn encode(message: &Message) -> Result<Vec<u8>, bincode::error::EncodeError> {
-	bincode::serde::encode_to_vec(message, bincode::config::standard())
-}
-
-fn decode(bytes: &[u8]) -> Result<Message, bincode::error::DecodeError> {
-	let (message, _) =
-		bincode::serde::decode_from_slice(bytes, bincode::config::standard().with_limit::<MAX_MESSAGE>())?;
-	Ok(message)
-}
-
-// === Length-prefixed framing ===
-
-pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Message) -> std::io::Result<()> {
-	let bytes = encode(message).map_err(invalid)?;
-	writer.write_u32(bytes.len() as u32).await?;
-	writer.write_all(&bytes).await?;
-	Ok(())
-}
-
-pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Message> {
-	let len = reader.read_u32().await? as usize;
-	if len > MAX_MESSAGE {
-		return Err(invalid(format!("{len} byte message is too big")));
-	}
-	let mut bytes = vec![0u8; len];
-	reader.read_exact(&mut bytes).await?;
-	decode(&bytes).map_err(invalid)
-}
-
-fn invalid(reason: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
-	Error::new(ErrorKind::InvalidData, reason)
+/// Both programs can be started with a double-click, and Windows closes that window as soon as they end.
+pub fn hold_window_open() {
+	println!("Press Enter to close this window.");
+	let _ = std::io::stdin().read_line(&mut String::new());
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use enigo::{Axis, Button, Coordinate, Direction};
 
-	#[tokio::test]
-	async fn frame_survives_the_trip() {
-		let sent: Vec<u8> = (0..300_000).map(|i| i as u8).collect();
-		let mut wire = Vec::new();
-		write_message(&mut wire, &Message::Frame(sent.clone())).await.unwrap();
-		let Message::Frame(received) = read_message(&mut wire.as_slice()).await.unwrap() else {
-			panic!("expected a frame");
-		};
-		assert_eq!(received, sent);
-	}
-
-	#[tokio::test]
-	async fn oversized_length_is_refused() {
-		let wire = u32::MAX.to_be_bytes();
-		let error = read_message(&mut wire.as_slice()).await.unwrap_err();
-		assert_eq!(error.kind(), ErrorKind::InvalidData);
+	// vantage-relay/web/messages.test.js checks the same bytes, so the website and this can't drift apart.
+	#[test]
+	fn messages_keep_the_bytes_the_website_sends() {
+		let checks = [
+			(Message::Input(Token::Text("hé".into())), vec![2, 0, 3, 104, 195, 169]),
+			(
+				Message::Input(Token::MoveMouse(1919, 5, Coordinate::Abs)),
+				vec![2, 4, 251, 254, 14, 10, 0],
+			),
+			(
+				Message::Input(Token::Button(Button::Right, Direction::Press)),
+				vec![2, 3, 2, 0],
+			),
+			(
+				Message::Input(Token::Button(Button::Left, Direction::Release)),
+				vec![2, 3, 0, 1],
+			),
+			(Message::Input(Token::Scroll(-2, Axis::Vertical)), vec![2, 5, 3, 1]),
+			(
+				Message::Key {
+					name: "Tab".into(),
+					down: true,
+				},
+				vec![3, 3, 84, 97, 98, 1],
+			),
+			(
+				Message::Hello {
+					width: 2560,
+					height: 200,
+				},
+				vec![0, 251, 0, 10, 200],
+			),
+			(Message::Frame(vec![7, 8]), vec![1, 2, 7, 8]),
+			(Message::Screens { count: 2, showing: 1 }, vec![4, 2, 1]),
+			(Message::Show(1), vec![5, 1]),
+			(Message::Wheel { x: 0, y: -30 }, vec![6, 0, 59]),
+			(Message::SmoothScroll, vec![7]),
+		];
+		for (message, bytes) in checks {
+			let encoded = bincode::serde::encode_to_vec(&message, bincode::config::standard()).unwrap();
+			assert_eq!(encoded, bytes, "{message:?}");
+		}
 	}
 }
