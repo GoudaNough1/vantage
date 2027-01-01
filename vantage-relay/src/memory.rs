@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Known {
 	/// Which shared secret everything is using. Only a fingerprint of it, never the secret.
 	pub ring: Option<String>,

@@ -62,7 +62,11 @@ jobs:
       - run: cargo test --locked -p vantage-agent -p vantage-core -p vantage-relay --features enigo/x11rb
       - run: cargo build --release --locked -p vantage-relay
       - run: docker build -t ghcr.io/goudanough1/vantage-relay -f vantage-relay/Dockerfile .
+      - name: It starts, and stops because nothing is set up
+        run: docker run --rm ghcr.io/goudanough1/vantage-relay 2>&1 | grep "SESSION_KEY isn't set"
       - if: github.event_name == 'push'
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker push ghcr.io/goudanough1/vantage-relay
+          docker logout ghcr.io
+          docker manifest inspect ghcr.io/goudanough1/vantage-relay > /dev/null
