@@ -6,7 +6,9 @@ Everything between the two PCs is encrypted, and the viewer needs the host's pai
 
 ## Running it
 
-You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools, because OpenH264 gets compiled from source. Always use `--release`. The debug build is too slow to use.
+If you don't want to build it, sign in to GitHub, open the newest run under [Actions](https://github.com/GoudaNough1/vantage/actions) and download **vantage** at the bottom. Unzip it and double-click `vantage-host.exe` on the PC you want to control and `vantage-viewer.exe` on the one you're sitting at. They aren't signed, so Smart App Control blocks them if it's on.
+
+To build it yourself, you need [Rust](https://rustup.rs) and the Visual Studio C++ build tools, because OpenH264 gets compiled from source. Always use `--release`. The debug build is too slow to use.
 
 On the PC you want to control:
 
@@ -14,15 +16,15 @@ On the PC you want to control:
 cargo run --release -p vantage-host --bin vantage-host
 ```
 
-It shows a pairing code, which stays the same each time you start it. To get a new one, which locks out every PC you've paired, add `-- --new-code`. Windows may ask about the firewall the first time. Allow private networks only.
+It shows this PC's address and a pairing code. The code stays the same each time you start it. To get a new one, which locks out every PC you've paired, add `-- --new-code`. Windows may ask about the firewall the first time. Allow private networks only.
 
 On the PC you're sitting at:
 
 ```sh
-cargo run --release -p vantage-viewer -- 192.168.1.20:9000
+cargo run --release -p vantage-viewer
 ```
 
-Use the other PC's address there. It asks for the pairing code the first time and remembers it after that. If the code changes, add `--pair` to type it again. Closing the window disconnects, and the host goes back to waiting. It takes one viewer at a time.
+It asks for the other PC's address, or you can put it on the end of the command like `-- 192.168.1.20`. It also asks for the pairing code the first time and remembers it after that. If the code changes, add `--pair` to type it again. Closing the window disconnects, and the host goes back to waiting. It takes one viewer at a time.
 
 Try it with two PCs. If both halves run on the same one, moving the mouse moves the cursor onto the viewer window, which moves the mouse again.
 

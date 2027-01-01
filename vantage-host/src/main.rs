@@ -3,6 +3,7 @@ use enigo::{Enigo, Settings};
 use scap::capturer::{Capturer, Options, Resolution};
 use scap::frame::{Frame, FrameType};
 use std::error::Error;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -10,23 +11,32 @@ use std::thread;
 use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use vantage_core::{Message, PairingKey, accept};
+use vantage_core::{Message, PairingKey, accept, hold_window_open};
 use vantage_host::encoder::{BgraFrame, create_encoder};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
-const LISTEN_ADDR: &str = "0.0.0.0:9000";
+const PORT: u16 = 9000;
 const WARMUP_FRAMES: usize = 5;
 const TARGET_FPS: u32 = 30;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() {
 	make_dpi_aware();
+	if let Err(e) = run().await {
+		eprintln!("vantage-host: {e}");
+		hold_window_open();
+	}
+}
 
+async fn run() -> Result<(), Box<dyn Error>> {
 	let key = pairing_key(std::env::args().any(|arg| arg == "--new-code"))?;
+	let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
+	match local_address() {
+		Ok(address) => println!("vantage-host: address {address}"),
+		Err(_) => println!("vantage-host: couldn't find this PC's address, so look for IPv4 in ipconfig"),
+	}
 	println!("vantage-host: pairing code {}", key.code());
-
-	let listener = TcpListener::bind(LISTEN_ADDR).await?;
-	println!("vantage-host: listening on {LISTEN_ADDR}, waiting for a viewer...");
+	println!("vantage-host: waiting for a viewer. Keep this window open.");
 
 	loop {
 		let (socket, peer) = listener.accept().await?;
@@ -37,6 +47,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 		}
 		println!("vantage-host: viewer gone, waiting for the next one...");
 	}
+}
+
+// Connecting a UDP socket sends nothing. It only makes Windows pick the address it would use.
+fn local_address() -> std::io::Result<IpAddr> {
+	let socket = UdpSocket::bind("0.0.0.0:0")?;
+	socket.connect("1.1.1.1:80")?;
+	Ok(socket.local_addr()?.ip())
 }
 
 fn pairing_key(replace: bool) -> std::io::Result<PairingKey> {

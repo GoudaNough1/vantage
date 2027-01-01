@@ -12,7 +12,7 @@ use std::thread;
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use vantage_core::{Message, PairingKey, SecureReader, connect};
+use vantage_core::{Message, PairingKey, SecureReader, connect, hold_window_open};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -21,7 +21,7 @@ use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
-const DEFAULT_HOST: &str = "127.0.0.1:9000";
+const PORT: u16 = 9000;
 const MAX_WINDOW_WIDTH: u32 = 1600;
 
 // === Cross-thread events ===
@@ -53,6 +53,7 @@ struct App {
 	context: Option<Context<Arc<Window>>>,
 	surface: Option<ViewerSurface>,
 	frame: Option<DecodedFrame>,
+	disconnected: Option<String>,
 }
 
 impl App {
@@ -69,6 +70,7 @@ impl App {
 			context: None,
 			surface: None,
 			frame: None,
+			disconnected: None,
 		}
 	}
 
@@ -179,7 +181,7 @@ impl ApplicationHandler<ViewerEvent> for App {
 				}
 			}
 			ViewerEvent::Disconnected(reason) => {
-				eprintln!("vantage-viewer: disconnected: {reason}");
+				self.disconnected = Some(reason);
 				event_loop.exit();
 			}
 		}
@@ -403,14 +405,27 @@ async fn read_frames(
 	}
 }
 
+fn ask(question: &str) -> Result<String, Box<dyn Error>> {
+	print!("{question}: ");
+	std::io::stdout().flush()?;
+	let mut answer = String::new();
+	if std::io::stdin().read_line(&mut answer)? == 0 {
+		return Err("nothing was typed in".into());
+	}
+	Ok(answer.trim().to_string())
+}
+
+fn with_port(address: &str) -> String {
+	if address.contains(':') {
+		address.to_string()
+	} else {
+		format!("{address}:{PORT}")
+	}
+}
+
 fn ask_for_code() -> Result<PairingKey, Box<dyn Error>> {
 	loop {
-		print!("Pairing code from the other PC: ");
-		std::io::stdout().flush()?;
-		let mut code = String::new();
-		if std::io::stdin().read_line(&mut code)? == 0 {
-			return Err("no pairing code given".into());
-		}
+		let code = ask("Pairing code from the other PC")?;
 		match PairingKey::from_code(&code) {
 			Some(key) => return Ok(key),
 			None => println!("That isn't a whole code. It's 52 letters and numbers, and the dashes don't matter."),
@@ -418,15 +433,26 @@ fn ask_for_code() -> Result<PairingKey, Box<dyn Error>> {
 	}
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-	let mut host_addr = DEFAULT_HOST.to_string();
+fn main() {
+	if let Err(e) = run() {
+		eprintln!("vantage-viewer: {e}");
+		hold_window_open();
+	}
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+	let mut address = None;
 	let mut pair_again = false;
 	for arg in std::env::args().skip(1) {
 		match arg.as_str() {
 			"--pair" => pair_again = true,
-			_ => host_addr = arg,
+			_ => address = Some(arg),
 		}
 	}
+	let host_addr = with_port(&match address {
+		Some(address) => address,
+		None => ask("Address of the other PC")?,
+	});
 	let saved = if pair_again {
 		None
 	} else {
@@ -443,5 +469,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 	let proxy = event_loop.create_proxy();
 	let mut app = App::new(host_addr, key, proxy);
 	event_loop.run_app(&mut app)?;
-	Ok(())
+	match app.disconnected {
+		Some(reason) => Err(format!("disconnected: {reason}").into()),
+		None => Ok(()),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn adds_the_port_only_when_it_is_missing() {
+		assert_eq!(with_port("192.168.1.20"), "192.168.1.20:9000");
+		assert_eq!(with_port("192.168.1.20:9100"), "192.168.1.20:9100");
+	}
 }

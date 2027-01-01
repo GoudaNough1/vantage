@@ -13,3 +13,9 @@ pub enum Message {
 	Frame(Vec<u8>),
 	Input(Token),
 }
+
+/// Both programs can be started with a double-click, and Windows closes that window as soon as they end.
+pub fn hold_window_open() {
+	println!("Press Enter to close this window.");
+	let _ = std::io::stdin().read_line(&mut String::new());
+}
