@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use vantage_core::{Link, Message, PairingKey, SecureReader, ask, connect, data_folder, hold_window_open, join_host};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, NamedKey};
@@ -22,7 +22,8 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{Window, WindowId};
 
 const PORT: u16 = 9000;
-const MAX_WINDOW_WIDTH: u32 = 1600;
+// How much of this PC's screen the window can take, which leaves room for the taskbar and title bar.
+const SCREEN_SHARE: f64 = 0.85;
 
 // === Cross-thread events ===
 
@@ -175,7 +176,10 @@ impl ApplicationHandler<ViewerEvent> for App {
 				println!("vantage-viewer: connected, host is {width}x{height}");
 				self.host_size = Some((width, height));
 				if let Some(window) = &self.window {
-					let _ = window.request_inner_size(fit_window(width, height));
+					let screen = window
+						.current_monitor()
+						.map_or(PhysicalSize::new(1280, 720), |monitor| monitor.size());
+					let _ = window.request_inner_size(fit_window(width, height, screen));
 				}
 			}
 			ViewerEvent::Frame(frame) => {
@@ -229,12 +233,13 @@ impl ApplicationHandler<ViewerEvent> for App {
 	}
 }
 
-fn fit_window(width: u32, height: u32) -> LogicalSize<f64> {
-	if width <= MAX_WINDOW_WIDTH {
-		return LogicalSize::new(width as f64, height as f64);
-	}
-	let scale = MAX_WINDOW_WIDTH as f64 / width as f64;
-	LogicalSize::new(MAX_WINDOW_WIDTH as f64, (height as f64 * scale).round())
+// Full size if it fits, or smaller in the same shape.
+fn fit_window(width: u32, height: u32, screen: PhysicalSize<u32>) -> PhysicalSize<u32> {
+	let (width, height) = (width as f64, height as f64);
+	let scale = (screen.width as f64 * SCREEN_SHARE / width)
+		.min(screen.height as f64 * SCREEN_SHARE / height)
+		.min(1.0);
+	PhysicalSize::new((width * scale).round() as u32, (height * scale).round() as u32)
 }
 
 // === Input mapping (winit -> enigo tokens) ===
@@ -539,6 +544,13 @@ fn run() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn window_fits_a_smaller_screen() {
+		let laptop = PhysicalSize::new(1920, 1200);
+		assert_eq!(fit_window(2560, 1440, laptop), PhysicalSize::new(1632, 918));
+		assert_eq!(fit_window(1280, 720, laptop), PhysicalSize::new(1280, 720));
+	}
 
 	#[test]
 	fn adds_the_port_only_when_it_is_missing() {

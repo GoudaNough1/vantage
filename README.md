@@ -71,9 +71,10 @@ I build this one step at a time and try each step on real PCs before starting th
 - [x] Cut the delay on the host from about 2 seconds to about 20 ms
 - [x] Speed up the color conversion
 - [x] Encode on the graphics card
-- [ ] Pairing code and encryption (built, not tried on two PCs yet)
+- [x] Pairing code and encryption
 - [ ] Connect from anywhere through a relay (built, not tried on real PCs yet)
 - [ ] Use it from a phone (same)
+- [ ] Switch between screens when the PC has more than one
 
 Encoding 300 frames at 1080p on my laptop with Intel graphics:
 
