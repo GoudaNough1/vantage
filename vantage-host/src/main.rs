@@ -1,5 +1,7 @@
 use enigo::agent::{Agent, Token};
-use enigo::{Enigo, Settings};
+use enigo::{Direction, Enigo, Key, Settings};
+use qrcode::render::unicode::Dense1x2;
+use qrcode::{EcLevel, QrCode};
 use scap::capturer::{Capturer, Options, Resolution};
 use scap::frame::{Frame, FrameType};
 use std::error::Error;
@@ -8,16 +10,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
-use tokio::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, split};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use vantage_core::{Message, PairingKey, accept, hold_window_open};
+use vantage_core::{
+	Link, Message, PairingKey, accept, ask, clean_relay, data_folder, hold_window_open, wait_for_viewer,
+};
 use vantage_host::encoder::{BgraFrame, create_encoder};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 
 const PORT: u16 = 9000;
 const WARMUP_FRAMES: usize = 5;
 const TARGET_FPS: u32 = 30;
+const RETRY: Duration = Duration::from_secs(5);
+const SLOWEST_RETRY: Duration = Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() {
@@ -36,17 +43,92 @@ async fn run() -> Result<(), Box<dyn Error>> {
 		Err(_) => println!("vantage-host: couldn't find this PC's address, so look for IPv4 in ipconfig"),
 	}
 	println!("vantage-host: pairing code {}", key.code());
+	let relay = saved_relay(std::env::args().any(|arg| arg == "--relay"))?;
+	if let Some(relay) = &relay {
+		let link = Link {
+			relay: relay.clone(),
+			key: key.clone(),
+			name: std::env::var("COMPUTERNAME").unwrap_or_default(),
+		};
+		show_link(&link)?;
+	}
 	println!("vantage-host: waiting for a viewer. Keep this window open.");
 
 	loop {
-		let (socket, peer) = listener.accept().await?;
-		println!("vantage-host: viewer connected from {peer}");
-		if let Err(e) = serve_viewer(socket, &key).await {
-			eprintln!("vantage-host: turned {peer} away: {e}");
-			continue;
+		let served = tokio::select! {
+			nearby = listener.accept() => {
+				let (socket, peer) = nearby?;
+				println!("vantage-host: viewer connected from {peer}");
+				socket.set_nodelay(true)?;
+				let (read, write) = socket.into_split();
+				serve_viewer(read, write, &key).await
+			}
+			stream = viewer_from_relay(relay.as_deref(), &key) => {
+				println!("vantage-host: viewer connected through the relay");
+				let (read, write) = split(stream);
+				serve_viewer(read, write, &key).await
+			}
+		};
+		match served {
+			Ok(()) => println!("vantage-host: viewer gone, waiting for the next one..."),
+			Err(e) => eprintln!("vantage-host: turned that viewer away: {e}"),
 		}
-		println!("vantage-host: viewer gone, waiting for the next one...");
 	}
+}
+
+async fn viewer_from_relay(relay: Option<&str>, key: &PairingKey) -> DuplexStream {
+	let Some(relay) = relay else {
+		return std::future::pending().await;
+	};
+	let mut wait = RETRY;
+	loop {
+		let started = Instant::now();
+		match wait_for_viewer(relay, key).await {
+			Ok(stream) => return stream,
+			// A connection that lasted a while and then dropped is normal. One that never opened is worth saying.
+			Err(_) if started.elapsed() > SLOWEST_RETRY => wait = RETRY,
+			Err(e) => {
+				if wait == RETRY {
+					eprintln!("vantage-host: lost the relay, trying again: {e}");
+				}
+				wait = (wait * 2).min(SLOWEST_RETRY);
+			}
+		}
+		tokio::time::sleep(wait).await;
+	}
+}
+
+// Asks once, the first time it runs. An empty answer is saved too, so it doesn't ask again.
+fn saved_relay(ask_again: bool) -> Result<Option<String>, Box<dyn Error>> {
+	let file = data_folder()?.join("relay.txt");
+	if !ask_again && let Ok(saved) = std::fs::read_to_string(&file) {
+		return Ok(clean_relay(&saved));
+	}
+	let relay = loop {
+		let answer = ask("Relay address, or just Enter to only use your own network")?;
+		if answer.is_empty() {
+			break None;
+		}
+		match clean_relay(&answer) {
+			Some(relay) => break Some(relay),
+			None => println!("That doesn't look right. It starts with https://"),
+		}
+	};
+	std::fs::write(file, relay.as_deref().unwrap_or_default())?;
+	Ok(relay)
+}
+
+fn show_link(link: &Link) -> Result<(), Box<dyn Error>> {
+	let link = link.to_string();
+	let picture = QrCode::with_error_correction_level(&link, EcLevel::L)?
+		.render::<Dense1x2>()
+		.dark_color(Dense1x2::Light)
+		.light_color(Dense1x2::Dark)
+		.build();
+	println!("\nScan this with your phone's camera, or open the link under it on your other PC.");
+	println!("Anybody who has it can control this PC, so don't share it.\n");
+	println!("{picture}\n\n{link}\n");
+	Ok(())
 }
 
 // Connecting a UDP socket sends nothing. It only makes Windows pick the address it would use.
@@ -124,10 +206,12 @@ impl Handoff {
 	}
 }
 
-async fn serve_viewer(socket: TcpStream, key: &PairingKey) -> std::io::Result<()> {
-	socket.set_nodelay(true)?;
-	let (read_half, write_half) = socket.into_split();
-	let (mut viewer_input, mut viewer_output) = accept(read_half, write_half, key).await?;
+async fn serve_viewer<R, W>(read: R, write: W, key: &PairingKey) -> std::io::Result<()>
+where
+	R: AsyncRead + Unpin + Send + 'static,
+	W: AsyncWrite + Unpin,
+{
+	let (mut viewer_input, mut viewer_output) = accept(read, write, key).await?;
 	println!("vantage-host: pairing code matched, sharing the screen");
 
 	let (frame_tx, mut frame_rx) = mpsc::channel::<Message>(2);
@@ -160,6 +244,14 @@ async fn serve_viewer(socket: TcpStream, key: &PairingKey) -> std::io::Result<()
 						break;
 					}
 				}
+				Ok(Message::Key { name, down }) => {
+					let direction = if down { Direction::Press } else { Direction::Release };
+					if let Some(key) = key_named(&name)
+						&& input_tx.send(Token::Key(key, direction)).is_err()
+					{
+						break;
+					}
+				}
 				Ok(_) => {}
 				Err(_) => break,
 			}
@@ -180,6 +272,48 @@ async fn serve_viewer(socket: TcpStream, key: &PairingKey) -> std::io::Result<()
 	let _ = encode.join();
 	let _ = injector.join();
 	Ok(())
+}
+
+// The names browsers use for keys.
+fn key_named(name: &str) -> Option<Key> {
+	let mut letters = name.chars();
+	if let (Some(letter), None) = (letters.next(), letters.next()) {
+		return Some(Key::Unicode(letter));
+	}
+	Some(match name {
+		"Shift" => Key::Shift,
+		"Control" => Key::Control,
+		"Alt" => Key::Alt,
+		"Meta" => Key::Meta,
+		"Enter" => Key::Return,
+		"Backspace" => Key::Backspace,
+		"Tab" => Key::Tab,
+		"Escape" => Key::Escape,
+		"Delete" => Key::Delete,
+		"Insert" => Key::Insert,
+		"ArrowUp" => Key::UpArrow,
+		"ArrowDown" => Key::DownArrow,
+		"ArrowLeft" => Key::LeftArrow,
+		"ArrowRight" => Key::RightArrow,
+		"Home" => Key::Home,
+		"End" => Key::End,
+		"PageUp" => Key::PageUp,
+		"PageDown" => Key::PageDown,
+		"CapsLock" => Key::CapsLock,
+		"F1" => Key::F1,
+		"F2" => Key::F2,
+		"F3" => Key::F3,
+		"F4" => Key::F4,
+		"F5" => Key::F5,
+		"F6" => Key::F6,
+		"F7" => Key::F7,
+		"F8" => Key::F8,
+		"F9" => Key::F9,
+		"F10" => Key::F10,
+		"F11" => Key::F11,
+		"F12" => Key::F12,
+		_ => return None,
+	})
 }
 
 fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Token>) {

@@ -1,0 +1,9 @@
+{
+	"name": "Vantage",
+	"short_name": "Vantage",
+	"start_url": "./",
+	"display": "fullscreen",
+	"background_color": "#16202a",
+	"theme_color": "#16202a",
+	"icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

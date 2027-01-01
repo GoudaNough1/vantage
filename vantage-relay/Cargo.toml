@@ -1,0 +1,13 @@
+[package]
+name = "vantage-relay"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["fs"] }
+futures-util = { workspace = true }
+axum = { version = "0.8", features = ["ws"] }
+ureq = "3"
+
+[dev-dependencies]
+vantage-core = { workspace = true }

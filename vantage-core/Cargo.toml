@@ -10,6 +10,9 @@ tokio = { workspace = true }
 snow = { workspace = true }
 data-encoding = { workspace = true }
 getrandom = "0.3"
+sha2 = "0.10"
+futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
 enigo = { workspace = true }
 
 [dev-dependencies]

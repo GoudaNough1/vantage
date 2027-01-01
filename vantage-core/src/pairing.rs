@@ -59,14 +59,18 @@ impl fmt::Debug for PairingKey {
 	}
 }
 
-// %LOCALAPPDATA% is private to the signed-in Windows user.
-fn path(name: &str) -> Result<PathBuf> {
+/// %LOCALAPPDATA% is private to the signed-in Windows user.
+pub fn data_folder() -> Result<PathBuf> {
 	let local = env::var_os("LOCALAPPDATA").ok_or_else(|| Error::new(ErrorKind::NotFound, "LOCALAPPDATA isn't set"))?;
+	Ok(PathBuf::from(local).join("Vantage"))
+}
+
+fn path(name: &str) -> Result<PathBuf> {
 	let file: String = name
 		.chars()
 		.map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' })
 		.collect();
-	Ok(PathBuf::from(local).join("Vantage").join(format!("{file}.key")))
+	Ok(data_folder()?.join(format!("{file}.key")))
 }
 
 #[cfg(test)]

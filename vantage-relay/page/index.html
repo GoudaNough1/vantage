@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#16202a">
+<title>Vantage</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<style>
+:root { color-scheme: dark; --night: #16202a; --panel: #213140; --line: #3a4f60; --text: #e6edf0; --soft: #a9bac4; --sun: #e8b25c; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; background: var(--night); color: var(--text); font: 1.0625rem/1.5 system-ui, sans-serif; overscroll-behavior: none; }
+button, textarea { font: inherit; color: inherit; }
+button { min-height: 48px; padding: 0 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); touch-action: manipulation; }
+button:focus-visible, textarea:focus-visible { outline: 3px solid var(--sun); outline-offset: 2px; }
+#home { max-width: 34rem; margin: 0 auto; padding: max(32px, env(safe-area-inset-top)) 20px 32px; }
+h1 { margin: 0 0 24px; font-size: 1.75rem; line-height: 1.2; }
+h2 { margin: 32px 0 8px; font-size: 1.125rem; }
+ul { margin: 0; padding: 0; list-style: none; }
+li { display: flex; gap: 8px; margin-bottom: 8px; }
+li .open { flex: 1; min-height: 64px; text-align: left; font-size: 1.25rem; font-weight: 600; overflow-wrap: anywhere; }
+li .forget { color: var(--soft); }
+p { margin: 0 0 12px; }
+.soft { color: var(--soft); }
+#problem { padding: 12px 16px; border-left: 4px solid var(--sun); background: var(--panel); }
+textarea { width: 100%; min-height: 88px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+#add button { margin-top: 8px; background: var(--sun); border-color: var(--sun); color: #16202a; font-weight: 600; }
+#session { display: flex; flex-direction: column; height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+#stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; background: #0b1117; }
+#screen { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+#status { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; }
+#keys { display: flex; gap: 6px; padding: 6px; overflow-x: auto; background: var(--night); }
+#keys button { flex: none; padding: 0 14px; }
+#keys button[aria-pressed="true"] { background: var(--sun); border-color: var(--sun); color: #16202a; }
+#typing { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; min-height: 0; padding: 0; border: 0; opacity: 0; font-size: 16px; }
+</style>
+</head>
+<body>
+<main id="home">
+	<h1>Vantage</h1>
+	<p id="problem" role="alert" hidden></p>
+	<ul id="pcs"></ul>
+	<p id="empty" class="soft" hidden>No PCs on this device yet. Open Vantage on your PC, then scan the code it shows with this phone's camera.</p>
+	<form id="add">
+		<h2><label for="link">Add a PC with its link</label></h2>
+		<textarea id="link" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+		<button>Add this PC</button>
+	</form>
+</main>
+<div id="session" hidden>
+	<div id="stage">
+		<canvas id="screen"></canvas>
+		<p id="status" role="status"></p>
+	</div>
+	<div id="keys" role="toolbar" aria-label="Controls">
+		<button data-do="leave">Close</button>
+		<button data-do="keyboard">Keyboard</button>
+		<button data-do="drag" aria-pressed="false">Drag</button>
+		<button data-do="fit">Fit</button>
+		<button data-hold="Control" aria-pressed="false">Ctrl</button>
+		<button data-hold="Alt" aria-pressed="false">Alt</button>
+		<button data-hold="Shift" aria-pressed="false">Shift</button>
+		<button data-key="Meta">Win</button>
+		<button data-key="Escape">Esc</button>
+		<button data-key="Tab">Tab</button>
+		<button data-key="Delete">Del</button>
+		<button data-key="ArrowLeft" aria-label="Left arrow">&larr;</button>
+		<button data-key="ArrowUp" aria-label="Up arrow">&uarr;</button>
+		<button data-key="ArrowDown" aria-label="Down arrow">&darr;</button>
+		<button data-key="ArrowRight" aria-label="Right arrow">&rarr;</button>
+	</div>
+	<textarea id="typing" aria-label="Type on the other PC" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

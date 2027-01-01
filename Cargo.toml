@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["vantage-core", "vantage-host", "vantage-viewer"]
+members = ["vantage-core", "vantage-host", "vantage-relay", "vantage-viewer"]
 
 [workspace.package]
 edition = "2024"
@@ -12,4 +12,6 @@ snow = "0.10.3"
 data-encoding = "2"
 bincode = { version = "2", features = ["serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 enigo = { version = "0.6.1", default-features = false, features = ["serde"] }

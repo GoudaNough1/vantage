@@ -26,3 +26,23 @@ jobs:
           path: |
             portable/release/vantage-host.exe
             portable/release/vantage-viewer.exe
+
+  relay:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm ci && npm test && npm run build
+        working-directory: vantage-relay/web
+      - run: cargo test --locked -p vantage-core -p vantage-relay --features enigo/x11rb
+      - run: cargo build --release --locked -p vantage-relay
+      - run: docker build -t ghcr.io/goudanough1/vantage-relay -f vantage-relay/Dockerfile .
+      - if: github.event_name == 'push'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push ghcr.io/goudanough1/vantage-relay
