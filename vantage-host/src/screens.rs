@@ -1,9 +1,10 @@
 //! Which screens this PC has, and moving the mouse across all of them.
 
-use scap::Target;
+use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::Duration;
 use std::{ptr, thread};
+use windows_capture::monitor::Monitor;
 use windows_sys::Win32::Foundation::{LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows_sys::Win32::System::Power::{
@@ -29,17 +30,12 @@ pub struct Screen {
 }
 
 impl Screen {
-	/// None means the main screen, which is what scap uses without one.
-	pub fn target(&self) -> Option<Target> {
-		// scap panics if it runs into a window with a strange title while it makes this list.
-		let targets = std::panic::catch_unwind(scap::get_all_targets).unwrap_or_default();
-		targets
-			.into_iter()
-			.find(|target| matches!(target, Target::Display(display) if display.raw_handle.0 as isize == self.handle))
+	pub fn monitor(&self) -> Monitor {
+		Monitor::from_raw_hmonitor(self.handle as *mut c_void)
 	}
 }
 
-/// scap captures physical pixels. Without this, the mouse gets placed in scaled ones and the cursor drifts.
+/// The screen gets captured in physical pixels. Without this, the mouse gets placed in scaled ones and the cursor drifts.
 pub fn make_dpi_aware() {
 	unsafe {
 		SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

@@ -4,8 +4,6 @@ use crate::encoder::{BgraFrame, create_encoder};
 use crate::screens::{Screen, list_screens, move_mouse, nudge_mouse, stay_on};
 use enigo::agent::{Agent, Token};
 use enigo::{Coordinate, Direction, Enigo, Key, Settings};
-use scap::capturer::{Capturer, Options, Resolution};
-use scap::frame::{Frame, FrameType};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,8 +12,11 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{Receiver, channel};
 use vantage_core::{Message, PairingKey, accept};
+use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+use windows_capture::frame::Frame;
+use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::settings::{ColorFormat, CursorCaptureSettings, DrawBorderSettings, Settings as CaptureSettings};
 
-const WARMUP_FRAMES: usize = 5;
 const TARGET_FPS: u32 = 30;
 
 // === Capture to encode handoff ===
@@ -49,6 +50,8 @@ impl Handoff {
 	}
 
 	fn shutdown(&self) {
+		// Held so a thread that's about to wait can't miss it.
+		let _slot = self.slot.lock().unwrap();
 		self.running.store(false, Ordering::Relaxed);
 		self.ready.notify_all();
 	}
@@ -56,7 +59,14 @@ impl Handoff {
 	fn put(&self, frame: CapturedFrame) {
 		self.started.store(true, Ordering::Relaxed);
 		*self.slot.lock().unwrap() = Some(frame);
-		self.ready.notify_one();
+		self.ready.notify_all();
+	}
+
+	fn wait_for_shutdown(&self) {
+		let mut slot = self.slot.lock().unwrap();
+		while self.running() {
+			slot = self.ready.wait(slot).unwrap();
+		}
 	}
 
 	fn take(&self) -> Option<CapturedFrame> {
@@ -256,52 +266,61 @@ fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Token>, showing: &Mutex<Scre
 	}
 }
 
-fn capture_loop(handoff: &Handoff, screen: Screen) -> Result<(), Box<dyn Error>> {
-	if !scap::is_supported() {
-		return Err("screen capture unsupported on this system (needs Windows 10 1903+ for Graphics Capture)".into());
+/// Hands over every picture Windows sends. Windows calls this on a thread of its own.
+struct Capture(Arc<Handoff>);
+
+impl GraphicsCaptureApiHandler for Capture {
+	type Flags = Arc<Handoff>;
+	type Error = Box<dyn Error + Send + Sync>;
+
+	fn new(context: Context<Self::Flags>) -> Result<Self, Self::Error> {
+		Ok(Self(context.flags))
 	}
+
+	fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<(), Self::Error> {
+		let (width, height) = (frame.width(), frame.height());
+		let data = frame.buffer()?.as_nopadding_buffer()?.to_vec();
+		self.0.put(CapturedFrame { width, height, data });
+		Ok(())
+	}
+
+	// The screen got unplugged or turned off.
+	fn on_closed(&mut self) -> Result<(), Self::Error> {
+		self.0.shutdown();
+		Ok(())
+	}
+}
+
+fn capture_loop(handoff: &Arc<Handoff>, screen: Screen) -> Result<(), Box<dyn Error>> {
 	let _on = stay_on();
-
-	let options = Options {
-		fps: TARGET_FPS,
-		show_cursor: true,
-		show_highlight: false,
-		target: screen.target(),
-		output_type: FrameType::BGRAFrame,
-		output_resolution: Resolution::Captured,
-		..Default::default()
-	};
-	let mut capturer = Capturer::build(options)?;
-	capturer.start_capture();
-
-	for _ in 0..WARMUP_FRAMES {
-		capturer.get_next_frame()?;
-	}
-
-	while handoff.running() {
-		let Frame::BGRA(captured) = capturer.get_next_frame()? else {
-			return Err("expected a BGRA frame from the Windows capture engine".into());
-		};
-		handoff.put(CapturedFrame {
-			width: captured.width as u32,
-			height: captured.height as u32,
-			data: captured.data,
-		});
-	}
-
-	capturer.stop_capture();
+	let capture = Capture::start_free_threaded(CaptureSettings::new(
+		screen.monitor(),
+		CursorCaptureSettings::WithCursor,
+		DrawBorderSettings::Default,
+		ColorFormat::Bgra8,
+		handoff.clone(),
+	))?;
+	handoff.wait_for_shutdown();
+	capture.stop()?;
 	Ok(())
 }
 
 fn encode_loop(handoff: &Handoff, tx: &tokio::sync::mpsc::Sender<Message>) -> Result<(), Box<dyn Error>> {
 	let start = Instant::now();
 
+	// Changes if somebody turns the screen or picks another resolution.
+	let mut size = (0, 0);
 	let mut encoder = None;
 	let mut last_hash: Option<u64> = None;
 	while let Some(frame) = handoff.take() {
 		let (width, height) = (frame.width, frame.height);
-		if encoder.is_none() && tx.blocking_send(Message::Hello { width, height }).is_err() {
-			break;
+		if size != (width, height) {
+			if tx.blocking_send(Message::Hello { width, height }).is_err() {
+				break;
+			}
+			size = (width, height);
+			encoder = None;
+			last_hash = None;
 		}
 		let encoder = encoder.get_or_insert_with(|| create_encoder(width, height, TARGET_FPS));
 
@@ -338,22 +357,28 @@ mod tests {
 	use std::time::Duration;
 	use tokio::time::timeout;
 
-	// Needs a desktop to look at, so it won't pass over a plain remote shell.
-	#[tokio::test]
-	async fn an_idle_screen_still_sends_a_picture() {
-		let screens = list_screens();
-		let mut stream = Stream::start(0, screens[0], screens.len());
-		let first_frame = async {
+	async fn first_picture(stream: &mut Stream) {
+		let picture = async {
 			loop {
 				match stream.frames.recv().await {
 					Some(Message::Frame(_)) => break,
-					Some(other) => println!("{other:?}"),
+					Some(_) => {}
 					None => panic!("the screen couldn't be captured"),
 				}
 			}
 		};
-		timeout(Duration::from_secs(15), first_frame)
+		timeout(Duration::from_secs(20), picture)
 			.await
-			.expect("nothing came within 15 seconds");
+			.expect("nothing came within 20 seconds");
+	}
+
+	// Needs a desktop to look at, so it won't pass over a plain remote shell.
+	#[tokio::test]
+	async fn an_idle_screen_sends_a_picture_every_time() {
+		let screens = list_screens();
+		for _ in 0..3 {
+			let mut stream = Stream::start(0, screens[0], screens.len());
+			first_picture(&mut stream).await;
+		}
 	}
 }
