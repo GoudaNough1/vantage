@@ -12,22 +12,38 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo run --release --locked -p vantage-host --bin encode_bench
       - run: cargo build --release --locked -p vantage-host -p vantage-viewer
         env:
           RUSTFLAGS: -C target-feature=+crt-static
           CARGO_TARGET_DIR: portable
+      - run: cargo build --release --locked -p vantage-relay --example pretend_azure
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+          CARGO_TARGET_DIR: portable
+      - name: Use it like a person would
+        working-directory: vantage-relay/web
+        timeout-minutes: 8
+        run: |
+          npm ci
+          npm run build
+          node windows.e2e.js ../../portable/release
+      - run: cargo run --release --locked -p vantage-host --bin encode_bench
       - uses: actions/upload-artifact@v4
         with:
           name: vantage
           path: |
+            portable/release/vantage.exe
             portable/release/vantage-host.exe
             portable/release/vantage-viewer.exe
 
   relay:
+    needs: windows
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -37,9 +53,13 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - uses: actions/download-artifact@v5
+        with:
+          name: vantage
+          path: programs
       - run: npm ci && npm test && npm run build
         working-directory: vantage-relay/web
-      - run: cargo test --locked -p vantage-core -p vantage-relay --features enigo/x11rb
+      - run: cargo test --locked -p vantage-agent -p vantage-core -p vantage-relay --features enigo/x11rb
       - run: cargo build --release --locked -p vantage-relay
       - run: docker build -t ghcr.io/goudanough1/vantage-relay -f vantage-relay/Dockerfile .
       - if: github.event_name == 'push'

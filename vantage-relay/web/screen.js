@@ -12,7 +12,9 @@ export class Screen {
 		this.fit();
 	}
 
+	// A new size means a new stream, like after switching screens.
 	resize(width, height) {
+		this.stop();
 		this.canvas.width = width;
 		this.canvas.height = height;
 		this.fit();

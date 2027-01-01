@@ -1,14 +1,12 @@
-// The phone's half of vantage-core/src/secure.rs: Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s.
+// The browser's half of vantage-core/src/secure.rs: Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s.
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { x25519 } from '@noble/curves/ed25519.js';
 import { blake2s } from '@noble/hashes/blake2.js';
 import { hmac } from '@noble/hashes/hmac.js';
-import { sha256 } from '@noble/hashes/sha2.js';
 
 const NAME = new TextEncoder().encode('Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s');
 const PROLOGUE = new TextEncoder().encode('vantage 1');
 const EMPTY = new Uint8Array();
-const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const TAG = 16;
 const MAX_CHUNK = 65535 - TAG;
 
@@ -20,31 +18,6 @@ export function joinBytes(...parts) {
 		offset += part.length;
 	}
 	return joined;
-}
-
-export function readCode(code) {
-	const letters = code.toUpperCase().replace(/[^A-Z0-9]/g, '');
-	if (letters.length !== 52) return null;
-	const key = new Uint8Array(32);
-	let bits = 0;
-	let held = 0;
-	let filled = 0;
-	for (const letter of letters) {
-		const value = ALPHABET.indexOf(letter);
-		if (value < 0) return null;
-		held = ((held << 5) | value) & 0xfff;
-		bits += 5;
-		if (bits >= 8) {
-			bits -= 8;
-			key[filled++] = held >> bits;
-		}
-	}
-	return key;
-}
-
-export function roomFor(key) {
-	const digest = sha256(joinBytes(new TextEncoder().encode('vantage room'), key));
-	return Array.from(digest.slice(0, 16), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function cipher(key, counter, extra) {

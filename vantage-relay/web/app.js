@@ -1,74 +1,126 @@
-import { openConnection } from './connection.js';
-import { key, typed } from './messages.js';
-import { readCode } from './noise.js';
+import { openConnection, socketTo } from './connection.js';
+import { key, show, typed } from './messages.js';
+import { askToJoin, keyFor, letIn, openLine, ringId, saveRing, savedRing } from './ring.js';
 import { Screen } from './screen.js';
 import { listenForTouch } from './touch.js';
 
 const $ = (id) => document.getElementById(id);
-const RELAY = location.origin + location.pathname.replace(/\/(index\.html)?$/, '');
-const STORE = 'vantage-pcs';
+const NEW_PC = 'vantage-new-pc';
+const REFRESH = 5000;
+// Looking keeps the website running in Azure, so it stops after a while if nobody touches anything.
+const STOP_LOOKING = 5 * 60_000;
 const NAMED = /^(Enter|Backspace|Tab|Escape|Delete|Insert|Home|End|PageUp|PageDown|CapsLock|Shift|Control|Alt|Meta|Arrow\w+|F\d+)$/;
 
+let me = null;
 let connection = null;
 let wakeLock = null;
 let dragging = false;
+let screens = { count: 1, showing: 0 };
+let lastTouched = Date.now();
+let checking = false;
+let addingPc = false;
 const held = new Set();
 const shortcut = new Set();
 
 const send = (message) => connection?.send(message);
 const screen = new Screen($('stage'), $('screen'), (problem) => leave(problem));
 
-// === Saved PCs ===
+// === The website ===
 
-function savedPcs() {
+async function call(path, method = 'GET', body) {
+	const answer = await fetch(path, {
+		method,
+		headers: { 'x-vantage': '1', ...(body && { 'content-type': 'application/json' }) },
+		body: body && JSON.stringify(body),
+	});
+	if (answer.status === 401) throw new SignedOut();
+	if (!answer.ok) throw new Error((await answer.text()) || "That didn't work. Try again.");
+	return answer;
+}
+
+class SignedOut extends Error {}
+
+async function refresh() {
+	const before = JSON.stringify(me);
 	try {
-		return JSON.parse(localStorage.getItem(STORE)) ?? [];
-	} catch {
-		return [];
+		me = await (await call('/api/me')).json();
+	} catch (error) {
+		if (error instanceof SignedOut) me = null;
+		else return showProblem("Can't reach Vantage right now. Check your connection.");
 	}
+	// Drawing again when nothing changed would take the focus off whatever you're about to press.
+	if ($('loading').hidden && JSON.stringify(me) === before) return;
+	$('loading').hidden = true;
+	draw();
 }
 
-function savePcs(pcs) {
-	try {
-		localStorage.setItem(STORE, JSON.stringify(pcs));
-	} catch {
-		showProblem("This browser won't save PCs, so you'll need the link each time.");
+function make(tag, text, details = {}) {
+	return Object.assign(document.createElement(tag), { textContent: text, ...details });
+}
+
+const hasRing = () => {
+	const ring = savedRing();
+	return Boolean(ring && me.ring === ringId(ring));
+};
+
+function draw() {
+	$('signed-out').hidden = Boolean(me);
+	$('list').hidden = !me;
+	const newPc = readNewPc();
+	$('setup').hidden = !me || !newPc;
+	if (newPc) {
+		$('setup-title').textContent = `Add ${newPc.name}?`;
+		$('welcome').textContent = `Sign in to add ${newPc.name}.`;
 	}
-}
+	if (!me) return $('joining').replaceChildren();
 
-function pcFromLink(link) {
-	const [relay, secret = ''] = link.trim().split('#');
-	const [code, name = 'PC'] = secret.split('&');
-	if (!readCode(code) || relay.replace(/\/$/, '') !== RELAY) return null;
-	return { code, name: name.slice(0, 40) };
-}
-
-function remember(pc) {
-	savePcs([pc, ...savedPcs().filter((saved) => saved.name !== pc.name)]);
-}
-
-function showPcs() {
-	const pcs = savedPcs();
-	$('empty').hidden = pcs.length > 0;
 	$('pcs').replaceChildren(
-		...pcs.map((pc) => {
+		...me.pcs.map((pc) => {
+			const open = make('button', pc.name, { className: 'open', onclick: () => start(pc) });
+			open.append(make('span', pc.ready ? 'Ready' : 'Off or asleep', { className: pc.ready ? 'ready' : '' }));
 			const row = document.createElement('li');
-			const open = document.createElement('button');
-			open.className = 'open';
-			open.textContent = pc.name;
-			open.onclick = () => start(pc);
-			const forget = document.createElement('button');
-			forget.className = 'forget';
-			forget.textContent = 'Forget';
-			forget.setAttribute('aria-label', `Forget ${pc.name}`);
-			forget.onclick = () => {
-				savePcs(savedPcs().filter((saved) => saved.code !== pc.code));
-				showPcs();
-			};
-			row.append(open, forget);
+			row.append(open);
 			return row;
 		}),
 	);
+	$('add').hidden = (me.pcs.length > 0 && !addingPc) || Boolean(newPc);
+	$('add-another').hidden = me.pcs.length === 0;
+
+	const known = [
+		...me.pcs.map((pc) => ({ ...pc, path: `/api/pcs/${pc.id}` })),
+		...me.devices.map((device) => ({ ...device, path: `/api/devices/${device.id}` })),
+	];
+	$('known').replaceChildren(
+		...known.map(({ id, name, path }) => {
+			const row = make('li', id === me.device ? `${name} (this one)` : name);
+			if (id !== me.device) row.append(make('button', 'Remove', { className: 'plain', onclick: () => remove(name, path) }));
+			return row;
+		}),
+	);
+
+	$('joining').replaceChildren(
+		...(checking || !hasRing() ? [] : me.joining).map((joining) => {
+			const row = make('li', '', { className: 'card' });
+			const buttons = make('div', '', { className: 'row' });
+			buttons.append(make('button', "Yes, it's me", { className: 'main', onclick: () => introduce(joining) }));
+			row.append(make('h2', `${joining.name} wants to use your PCs`), make('p', 'Is that you?'), buttons);
+			return row;
+		}),
+	);
+}
+
+async function change(path, method, body) {
+	try {
+		showProblem(null);
+		await call(path, method, body);
+	} catch (error) {
+		if (!(error instanceof SignedOut)) showProblem(error.message);
+	}
+	await refresh();
+}
+
+function remove(name, path) {
+	if (confirm(`Remove ${name}? You can add it again later.`)) change(path, 'DELETE');
 }
 
 function showProblem(problem) {
@@ -76,21 +128,118 @@ function showProblem(problem) {
 	$('problem').hidden = !problem;
 }
 
+// === Adding a PC ===
+
+// The PC opens this page with its details after the #. Signing in leaves the page, so they wait here meanwhile.
+function keepNewPc() {
+	const details = new URLSearchParams(location.hash.slice(1));
+	const [claim, name] = [details.get('add'), details.get('name')];
+	if (location.hash) history.replaceState(null, '', '/');
+	if (/^[0-9a-f]{64}$/.test(claim)) sessionStorage.setItem(NEW_PC, JSON.stringify({ claim, name: name || 'this PC' }));
+}
+
+const readNewPc = () => JSON.parse(sessionStorage.getItem(NEW_PC));
+
+$('setup-yes').onclick = async () => {
+	const newPc = readNewPc();
+	sessionStorage.removeItem(NEW_PC);
+	addingPc = false;
+	await change('/api/pcs', 'POST', newPc);
+};
+$('setup-no').onclick = () => {
+	sessionStorage.removeItem(NEW_PC);
+	draw();
+};
+
+// === Letting a new device in ===
+
+function showCheck(title, text, number) {
+	$('check').hidden = false;
+	$('check-title').textContent = title;
+	$('check-text').textContent = text;
+	$('number').hidden = $('check-yes').hidden = !number;
+	$('number').textContent = number ?? '';
+}
+
+const answer = () =>
+	new Promise((resolve) => {
+		$('check-yes').onclick = () => {
+			$('check-yes').hidden = true;
+			resolve(true);
+		};
+		$('check-no').onclick = () => resolve(false);
+	});
+
+async function check(path, talk, failed) {
+	checking = true;
+	showProblem(null);
+	const socket = socketTo(path);
+	$('check-no').onclick = () => socket.close();
+	draw();
+	try {
+		await talk(await openLine(socket));
+		return true;
+	} catch {
+		showProblem(failed);
+		return false;
+	} finally {
+		socket.close();
+		checking = false;
+		$('check').hidden = true;
+		await refresh();
+		draw();
+	}
+}
+
+function joinRing() {
+	showCheck(
+		'First time on this device',
+		"Your PC is asking if this is you. Say yes there and it'll show a number. Another device you already use works too.",
+	);
+	return check(
+		'/live/join',
+		async (line) => {
+			const ring = await askToJoin(line, (number) => {
+				showCheck('Is this the number you see?', 'Check it against the other screen.', number);
+				return answer();
+			});
+			saveRing(ring);
+		},
+		"This device didn't get added. Try again with your PC in front of you.",
+	);
+}
+
+function introduce(joining) {
+	showCheck(`Adding ${joining.name}`, 'One moment.');
+	return check(
+		`/live/join/${joining.id}`,
+		(line) =>
+			letIn(line, savedRing(), (number) => {
+				showCheck(`Does ${joining.name} show this number?`, "Only say yes if they're the same.", number);
+				return answer();
+			}),
+		`${joining.name} didn't get added. Try again from there.`,
+	);
+}
+
 // === Session ===
 
-function start(pc) {
+async function start(pc) {
 	if (!('VideoDecoder' in window)) {
 		return showProblem("This browser can't play the picture. Try Chrome, or update the one you're using.");
 	}
 	showProblem(null);
+	if (!hasRing() && !(await joinRing())) return;
 	$('home').hidden = true;
 	$('session').hidden = false;
 	$('status').hidden = false;
-	$('status').textContent = `Connecting to ${pc.name}. The first time in a while takes about 20 seconds.`;
-	connection = openConnection(RELAY, pc.code, {
+	$('status').textContent = `Connecting to ${pc.name}.`;
+	showScreens({ count: 1, showing: 0 });
+	connection = openConnection(pc.id, keyFor(savedRing(), pc.id), {
 		onReady: () => ($('status').textContent = `Waiting for ${pc.name}'s screen.`),
 		onMessage: (message) => {
 			if (message.kind === 'hello') screen.resize(message.width, message.height);
+			if (message.kind === 'screens') showScreens(message);
 			if (message.kind === 'frame') {
 				$('status').hidden = true;
 				screen.play(message.data);
@@ -117,7 +266,14 @@ function leave(problem) {
 	$('home').hidden = false;
 	document.querySelectorAll('[data-hold]').forEach((control) => control.setAttribute('aria-pressed', 'false'));
 	showProblem(problem);
-	showPcs();
+	refresh();
+}
+
+function showScreens(next) {
+	screens = next;
+	const control = document.querySelector('[data-do="screen"]');
+	control.hidden = screens.count < 2;
+	control.textContent = `Screen ${screens.showing + 1} of ${screens.count}`;
 }
 
 // === Keys ===
@@ -147,12 +303,12 @@ function setDragging(on) {
 const ACTIONS = {
 	leave: () => leave(null),
 	keyboard: () => (document.activeElement === $('typing') ? $('typing').blur() : $('typing').focus()),
+	screen: () => send(show((screens.showing + 1) % screens.count)),
 	drag: () => setDragging(!dragging),
 	fit: () => screen.fit(),
 };
 
 // Tapping a button would close the phone's keyboard, so they never take the focus.
-$('keys').addEventListener('pointerdown', (event) => event.preventDefault());
 $('keys').addEventListener('mousedown', (event) => event.preventDefault());
 $('keys').addEventListener('click', ({ target }) => {
 	const control = target.closest('button');
@@ -172,8 +328,7 @@ const resetTyping = () => {
 resetTyping();
 
 typing.addEventListener('input', (event) => {
-	if (event.isComposing) return;
-	sendTyped();
+	if (!event.isComposing) sendTyped();
 });
 typing.addEventListener('compositionend', sendTyped);
 
@@ -214,30 +369,36 @@ function onKey(event, down) {
 
 // === Start ===
 
+$('add-another').onclick = () => {
+	addingPc = !addingPc;
+	draw();
+};
+$('signout').onclick = async () => {
+	saveRing(null);
+	await change('/api/signout', 'POST');
+};
+$('reset').onclick = async () => {
+	if (!confirm('Start over? This takes every PC and device off your list, and you add them again.')) return;
+	saveRing(null);
+	await change('/api/reset', 'POST');
+};
+
 listenForTouch($('stage'), screen, send, () => dragging);
 new ResizeObserver(() => (screen.zoomed ? screen.place() : screen.fit())).observe($('stage'));
 window.addEventListener('pagehide', () => leave(null));
+window.addEventListener('pointerdown', () => (lastTouched = Date.now()));
 document.addEventListener('visibilitychange', () => {
-	if (connection && !document.hidden && wakeLock?.released) {
+	if (document.hidden) return;
+	lastTouched = Date.now();
+	if (connection && wakeLock?.released) {
 		navigator.wakeLock.request('screen').then((lock) => (wakeLock = lock), () => {});
 	}
 });
+window.addEventListener('hashchange', () => (keepNewPc(), draw()));
+setInterval(() => {
+	const looking = me && !connection && !checking && !document.hidden && Date.now() - lastTouched < STOP_LOOKING;
+	if (looking) refresh();
+}, REFRESH);
 
-$('add').addEventListener('submit', (event) => {
-	event.preventDefault();
-	const pc = pcFromLink($('link').value);
-	if (!pc) return showProblem("That isn't a link for this relay. Copy the whole thing from the PC's Vantage window.");
-	showProblem(null);
-	$('link').value = '';
-	remember(pc);
-	showPcs();
-});
-
-if (location.hash) {
-	const scanned = pcFromLink(location.href);
-	// The code shouldn't stay in the address bar or the history.
-	history.replaceState(null, '', location.pathname);
-	if (scanned) remember(scanned);
-	else showProblem("That link isn't complete. Scan the code on the PC again.");
-}
-showPcs();
+keepNewPc();
+refresh();

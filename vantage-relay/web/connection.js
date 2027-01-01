@@ -1,13 +1,17 @@
-import { Handshake, Records, readCode, record, roomFor } from './noise.js';
+import { Handshake, Records, record } from './noise.js';
 import { readMessage } from './messages.js';
 
-const WAKE_TIMEOUT = 90_000;
+const WAKE_TIMEOUT = 60_000;
 
-export function openConnection(relay, code, { onMessage, onReady, onClosed }) {
-	const pairingKey = readCode(code);
-	const socket = new WebSocket(`${relay.replace(/^http/, 'ws')}/viewer/${roomFor(pairingKey)}`);
+export const socketTo = (path) => {
+	const socket = new WebSocket(`${location.origin.replace(/^http/, 'ws')}${path}`);
 	socket.binaryType = 'arraybuffer';
-	const handshake = new Handshake(pairingKey);
+	return socket;
+};
+
+export function openConnection(pc, key, { onMessage, onReady, onClosed }) {
+	const socket = socketTo(`/live/pc/${pc}`);
+	const handshake = new Handshake(key);
 	const records = new Records();
 	let secure = null;
 	let finished = false;
@@ -19,11 +23,11 @@ export function openConnection(relay, code, { onMessage, onReady, onClosed }) {
 		socket.close();
 		onClosed(reason);
 	};
-	const giveUp = setTimeout(() => finish("The relay didn't answer. Check your connection and try again."), WAKE_TIMEOUT);
+	const giveUp = setTimeout(() => finish("That PC didn't answer. Check your connection and try again."), WAKE_TIMEOUT);
 
 	socket.onmessage = ({ data }) => {
 		if (finished) return;
-		if (data === 'nobody') return finish("That PC isn't connected. Is Vantage open on it?");
+		if (data === 'nobody') return finish("That PC isn't answering. It might be off or asleep.");
 		if (data === 'ready') return socket.send(record(handshake.hello()));
 		if (typeof data === 'string') return;
 		try {
@@ -38,7 +42,7 @@ export function openConnection(relay, code, { onMessage, onReady, onClosed }) {
 				if (message) onMessage(readMessage(message));
 			}
 		} catch {
-			finish(secure ? 'Something changed the data on the way, so Vantage hung up.' : "The pairing code doesn't match that PC anymore.");
+			finish('The data from that PC was damaged on the way, so Vantage hung up.');
 		}
 	};
 	socket.onclose = () => finish(secure ? 'The connection dropped.' : "Couldn't connect to that PC.");

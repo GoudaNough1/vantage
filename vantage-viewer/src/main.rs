@@ -5,14 +5,14 @@ use openh264::formats::YUVSource;
 use openh264::nal_units;
 use softbuffer::{Context, Surface};
 use std::error::Error;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::thread;
-use tokio::io::{AsyncRead, AsyncWrite, split};
 use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use vantage_core::{Link, Message, PairingKey, SecureReader, ask, connect, data_folder, hold_window_open, join_host};
+use vantage_core::{Message, PairingKey, SecureReader, connect, hold_window_open};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -41,16 +41,11 @@ struct DecodedFrame {
 
 type ViewerSurface = Surface<Arc<Window>, Arc<Window>>;
 
-#[derive(Clone)]
-enum Target {
-	Nearby { address: String, key: PairingKey },
-	Relay(Link),
-}
-
 // === Window application ===
 
 struct App {
-	target: Target,
+	host_addr: String,
+	key: PairingKey,
 	proxy: EventLoopProxy<ViewerEvent>,
 	input_tx: UnboundedSender<Token>,
 	input_rx: Option<UnboundedReceiver<Token>>,
@@ -63,10 +58,11 @@ struct App {
 }
 
 impl App {
-	fn new(target: Target, proxy: EventLoopProxy<ViewerEvent>) -> Self {
+	fn new(host_addr: String, key: PairingKey, proxy: EventLoopProxy<ViewerEvent>) -> Self {
 		let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
 		Self {
-			target,
+			host_addr,
+			key,
 			proxy,
 			input_tx,
 			input_rx: Some(input_rx),
@@ -166,7 +162,7 @@ impl ApplicationHandler<ViewerEvent> for App {
 		self.surface = Some(surface);
 
 		if let Some(input_rx) = self.input_rx.take() {
-			start_network(self.target.clone(), self.proxy.clone(), input_rx);
+			start_network(self.host_addr.clone(), self.key.clone(), self.proxy.clone(), input_rx);
 		}
 	}
 
@@ -329,7 +325,12 @@ fn named_key(named: NamedKey) -> Option<EnigoKey> {
 
 // === Network and decode ===
 
-fn start_network(target: Target, proxy: EventLoopProxy<ViewerEvent>, input_rx: UnboundedReceiver<Token>) {
+fn start_network(
+	host_addr: String,
+	key: PairingKey,
+	proxy: EventLoopProxy<ViewerEvent>,
+	input_rx: UnboundedReceiver<Token>,
+) {
 	thread::spawn(move || {
 		let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
 			Ok(runtime) => runtime,
@@ -339,54 +340,28 @@ fn start_network(target: Target, proxy: EventLoopProxy<ViewerEvent>, input_rx: U
 			}
 		};
 		runtime.block_on(async {
-			if let Err(e) = reach_host(&target, &proxy, input_rx).await {
+			if let Err(e) = network_loop(&host_addr, &key, &proxy, input_rx).await {
 				let _ = proxy.send_event(ViewerEvent::Disconnected(e.to_string()));
 			}
 		});
 	});
 }
 
-async fn reach_host(
-	target: &Target,
-	proxy: &EventLoopProxy<ViewerEvent>,
-	input_rx: UnboundedReceiver<Token>,
-) -> Result<(), Box<dyn Error>> {
-	match target {
-		Target::Nearby { address, key } => {
-			let stream = TcpStream::connect(address).await?;
-			stream.set_nodelay(true)?;
-			let (read, write) = stream.into_split();
-			network_loop(read, write, target, key, proxy, input_rx).await
-		}
-		Target::Relay(link) => {
-			let (read, write) = split(join_host(&link.relay, &link.key).await?);
-			network_loop(read, write, target, &link.key, proxy, input_rx).await
-		}
-	}
-}
-
-async fn network_loop<R, W>(
-	read: R,
-	write: W,
-	target: &Target,
+async fn network_loop(
+	host_addr: &str,
 	key: &PairingKey,
 	proxy: &EventLoopProxy<ViewerEvent>,
 	mut input_rx: UnboundedReceiver<Token>,
-) -> Result<(), Box<dyn Error>>
-where
-	R: AsyncRead + Unpin,
-	W: AsyncWrite + Unpin + Send + 'static,
-{
-	let (mut host_output, mut host_input) = connect(read, write, key).await.map_err(|e| match e.kind() {
+) -> Result<(), Box<dyn Error>> {
+	let stream = TcpStream::connect(host_addr).await?;
+	stream.set_nodelay(true)?;
+	let (read_half, write_half) = stream.into_split();
+	let (mut host_output, mut host_input) = connect(read_half, write_half, key).await.map_err(|e| match e.kind() {
 		ErrorKind::TimedOut => "the host didn't answer. Is it an older version of Vantage?".to_string(),
 		_ => format!("the host turned this PC away ({e}). To type the pairing code again, add --pair"),
 	})?;
-	let saved = match target {
-		Target::Nearby { address, key } => key.save(address),
-		Target::Relay(link) => save_link(link),
-	};
-	if let Err(e) = saved {
-		eprintln!("vantage-viewer: couldn't save that PC, so you'll need to enter it again next time: {e}");
+	if let Err(e) = key.save(host_addr) {
+		eprintln!("vantage-viewer: couldn't save the pairing code, so you'll need it again next time: {e}");
 	}
 
 	let writer = tokio::spawn(async move {
@@ -403,8 +378,8 @@ where
 	result
 }
 
-async fn read_frames<R: AsyncRead + Unpin>(
-	host_output: &mut SecureReader<R>,
+async fn read_frames(
+	host_output: &mut SecureReader<OwnedReadHalf>,
 	proxy: &EventLoopProxy<ViewerEvent>,
 	decoder: &mut Decoder,
 ) -> Result<(), Box<dyn Error>> {
@@ -430,48 +405,19 @@ async fn read_frames<R: AsyncRead + Unpin>(
 					}
 				}
 			}
-			Message::Input(_) | Message::Key { .. } => {}
+			_ => {}
 		}
 	}
 }
 
-// === Choosing a PC ===
-
-fn saved_links() -> Vec<Link> {
-	data_folder()
-		.and_then(|folder| std::fs::read_to_string(folder.join("links.txt")))
-		.map(|links| links.lines().filter_map(Link::parse).collect())
-		.unwrap_or_default()
-}
-
-fn save_link(link: &Link) -> std::io::Result<()> {
-	let mut links = saved_links();
-	links.retain(|saved| saved.name != link.name);
-	links.insert(0, link.clone());
-	let folder = data_folder()?;
-	std::fs::create_dir_all(&folder)?;
-	std::fs::write(
-		folder.join("links.txt"),
-		links.iter().map(|link| format!("{link}\n")).collect::<String>(),
-	)
-}
-
-fn choose_pc() -> Result<String, Box<dyn Error>> {
-	let links = saved_links();
-	for (number, link) in links.iter().enumerate() {
-		println!("{}. {}", number + 1, link.name);
+fn ask(question: &str) -> Result<String, Box<dyn Error>> {
+	print!("{question}: ");
+	std::io::stdout().flush()?;
+	let mut answer = String::new();
+	if std::io::stdin().read_line(&mut answer)? == 0 {
+		return Err("nothing was typed in".into());
 	}
-	let question = if links.is_empty() {
-		"Link or address of the other PC"
-	} else {
-		"Number, or the link or address of another PC"
-	};
-	let answer = ask(question)?;
-	let saved = answer
-		.parse::<usize>()
-		.ok()
-		.and_then(|number| links.get(number.checked_sub(1)?));
-	Ok(saved.map_or(answer.clone(), Link::to_string))
+	Ok(answer.trim().to_string())
 }
 
 fn with_port(address: &str) -> String {
@@ -492,15 +438,6 @@ fn ask_for_code() -> Result<PairingKey, Box<dyn Error>> {
 	}
 }
 
-fn nearby(address: String, pair_again: bool) -> Result<Target, Box<dyn Error>> {
-	let saved = if pair_again { None } else { PairingKey::load(&address)? };
-	let key = match saved {
-		Some(key) => key,
-		None => ask_for_code()?,
-	};
-	Ok(Target::Nearby { address, key })
-}
-
 fn main() {
 	if let Err(e) = run() {
 		eprintln!("vantage-viewer: {e}");
@@ -517,23 +454,25 @@ fn run() -> Result<(), Box<dyn Error>> {
 			_ => address = Some(arg),
 		}
 	}
-	let choice = match address {
+	let host_addr = with_port(&match address {
 		Some(address) => address,
-		None => choose_pc()?,
+		None => ask("Address of the other PC")?,
+	});
+	let saved = if pair_again {
+		None
+	} else {
+		PairingKey::load(&host_addr)?
 	};
-	let target = match Link::parse(&choice) {
-		Some(link) => Target::Relay(link),
-		None => nearby(with_port(&choice), pair_again)?,
+	let key = match saved {
+		Some(key) => key,
+		None => ask_for_code()?,
 	};
-	match &target {
-		Target::Nearby { address, .. } => println!("vantage-viewer: connecting to {address}"),
-		Target::Relay(link) => println!("vantage-viewer: connecting to {} through the relay", link.name),
-	}
+	println!("vantage-viewer: connecting to {host_addr}");
 
 	let event_loop = EventLoop::<ViewerEvent>::with_user_event().build()?;
 	event_loop.set_control_flow(ControlFlow::Wait);
 	let proxy = event_loop.create_proxy();
-	let mut app = App::new(target, proxy);
+	let mut app = App::new(host_addr, key, proxy);
 	event_loop.run_app(&mut app)?;
 	match app.disconnected {
 		Some(reason) => Err(format!("disconnected: {reason}").into()),

@@ -4,7 +4,7 @@
 	"type": "module",
 	"scripts": {
 		"build": "esbuild app.js --bundle --minify --format=iife --target=chrome120,safari17 --outfile=../page/app.js",
-		"test": "node --test"
+		"test": "node --test *.test.js"
 	},
 	"dependencies": {
 		"@noble/ciphers": "2.5.0",
@@ -12,6 +12,7 @@
 		"@noble/hashes": "2.5.1"
 	},
 	"devDependencies": {
-		"esbuild": "^0.25.0"
+		"esbuild": "^0.25.0",
+		"playwright-core": "1.56"
 	}
 }

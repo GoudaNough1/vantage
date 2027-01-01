@@ -1,16 +1,15 @@
-mod link;
 mod pairing;
-mod relay;
+mod ring;
 mod secure;
+mod socket;
 
-pub use link::{Link, clean_relay};
 pub use pairing::{PairingKey, data_folder};
-pub use relay::{join_host, wait_for_viewer};
+pub use ring::{Ring, ask_to_join, let_in};
 pub use secure::{SecureReader, SecureWriter, accept, connect};
+pub use socket::{Socket, bridge, expect, open};
 
 use enigo::agent::Token;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Message {
@@ -20,21 +19,17 @@ pub enum Message {
 	},
 	Frame(Vec<u8>),
 	Input(Token),
-	/// A key by name, from the phone page. enigo numbers its own keys differently on every system.
+	/// A key by name, from the website. enigo numbers its own keys differently on every system.
 	Key {
 		name: String,
 		down: bool,
 	},
-}
-
-pub fn ask(question: &str) -> std::io::Result<String> {
-	print!("{question}: ");
-	std::io::stdout().flush()?;
-	let mut answer = String::new();
-	if std::io::stdin().read_line(&mut answer)? == 0 {
-		return Err(std::io::Error::other("nothing was typed in"));
-	}
-	Ok(answer.trim().to_string())
+	/// How many screens the PC has, and which one is being sent.
+	Screens {
+		count: u32,
+		showing: u32,
+	},
+	Show(u32),
 }
 
 /// Both programs can be started with a double-click, and Windows closes that window as soon as they end.
@@ -48,9 +43,9 @@ mod tests {
 	use super::*;
 	use enigo::{Axis, Button, Coordinate, Direction};
 
-	// vantage-relay/web/messages.test.js checks the same bytes, so the phone page and this can't drift apart.
+	// vantage-relay/web/messages.test.js checks the same bytes, so the website and this can't drift apart.
 	#[test]
-	fn messages_keep_the_bytes_the_phone_page_sends() {
+	fn messages_keep_the_bytes_the_website_sends() {
 		let checks = [
 			(Message::Input(Token::Text("hé".into())), vec![2, 0, 3, 104, 195, 169]),
 			(
@@ -81,6 +76,8 @@ mod tests {
 				vec![0, 251, 0, 10, 200],
 			),
 			(Message::Frame(vec![7, 8]), vec![1, 2, 7, 8]),
+			(Message::Screens { count: 2, showing: 1 }, vec![4, 2, 1]),
+			(Message::Show(1), vec![5, 1]),
 		];
 		for (message, bytes) in checks {
 			let encoded = bincode::serde::encode_to_vec(&message, bincode::config::standard()).unwrap();

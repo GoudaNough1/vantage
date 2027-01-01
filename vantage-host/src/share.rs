@@ -1,0 +1,325 @@
+//! Shares this PC's screen with one viewer, and plays their mouse and keyboard.
+
+use crate::encoder::{BgraFrame, create_encoder};
+use crate::screens::{Screen, list_screens, move_mouse, nudge_mouse, stay_on};
+use enigo::agent::{Agent, Token};
+use enigo::{Coordinate, Direction, Enigo, Key, Settings};
+use scap::capturer::{Capturer, Options, Resolution};
+use scap::frame::{Frame, FrameType};
+use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc::{Receiver, channel};
+use vantage_core::{Message, PairingKey, accept};
+
+const WARMUP_FRAMES: usize = 5;
+const TARGET_FPS: u32 = 30;
+
+// === Capture to encode handoff ===
+
+struct CapturedFrame {
+	width: u32,
+	height: u32,
+	data: Vec<u8>,
+}
+
+// Holds only the newest frame. When encoding falls behind, older frames get dropped instead of queued.
+struct Handoff {
+	slot: Mutex<Option<CapturedFrame>>,
+	ready: Condvar,
+	running: AtomicBool,
+}
+
+impl Handoff {
+	fn new() -> Self {
+		Self {
+			slot: Mutex::new(None),
+			ready: Condvar::new(),
+			running: AtomicBool::new(true),
+		}
+	}
+
+	fn running(&self) -> bool {
+		self.running.load(Ordering::Relaxed)
+	}
+
+	fn shutdown(&self) {
+		self.running.store(false, Ordering::Relaxed);
+		self.ready.notify_all();
+	}
+
+	fn put(&self, frame: CapturedFrame) {
+		*self.slot.lock().unwrap() = Some(frame);
+		self.ready.notify_one();
+	}
+
+	fn take(&self) -> Option<CapturedFrame> {
+		let mut slot = self.slot.lock().unwrap();
+		loop {
+			if let Some(frame) = slot.take() {
+				return Some(frame);
+			}
+			if !self.running() {
+				return None;
+			}
+			slot = self.ready.wait(slot).unwrap();
+		}
+	}
+}
+
+/// Returns once the viewer leaves, or right away if they don't have the right key.
+pub async fn share_screen<R, W>(read: R, write: W, key: &PairingKey) -> std::io::Result<()>
+where
+	R: AsyncRead + Unpin + Send + 'static,
+	W: AsyncWrite + Unpin,
+{
+	let (mut viewer_input, mut viewer_output) = accept(read, write, key).await?;
+	let screens = list_screens();
+	let first = *screens
+		.first()
+		.ok_or_else(|| std::io::Error::other("this PC has no screen"))?;
+
+	let showing = Arc::new(Mutex::new(first));
+	let (input_tx, input_rx) = std::sync::mpsc::channel::<Token>();
+	let injected = showing.clone();
+	thread::spawn(move || inject_loop(&input_rx, &injected));
+
+	// Reading can't be stopped halfway through a message, so it gets a task of its own.
+	let (wanted_tx, mut wanted) = channel(4);
+	let reader = tokio::spawn(async move {
+		while let Ok(message) = viewer_input.receive().await {
+			let token = match message {
+				Message::Input(token) => Some(token),
+				Message::Key { name, down } => key_named(&name).map(|key| {
+					let direction = if down { Direction::Press } else { Direction::Release };
+					Token::Key(key, direction)
+				}),
+				Message::Show(screen) => {
+					let _ = wanted_tx.send(screen as usize).await;
+					None
+				}
+				_ => None,
+			};
+			if let Some(token) = token
+				&& input_tx.send(token).is_err()
+			{
+				break;
+			}
+		}
+	});
+	let _reader = StopOnDrop(reader);
+
+	let mut stream = Stream::start(0, first, screens.len());
+	loop {
+		tokio::select! {
+			message = stream.frames.recv() => {
+				let Some(message) = message else {
+					return Err(std::io::Error::other("the screen couldn't be captured"));
+				};
+				if viewer_output.send(&message).await.is_err() {
+					return Ok(());
+				}
+			}
+			screen = wanted.recv() => {
+				let Some(number) = screen else { return Ok(()) };
+				if let Some(screen) = screens.get(number) {
+					*showing.lock().unwrap() = *screen;
+					stream = Stream::start(number, *screen, screens.len());
+				}
+			}
+		}
+	}
+}
+
+struct StopOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for StopOnDrop {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
+/// One screen being captured and encoded, until it's dropped.
+struct Stream {
+	frames: Receiver<Message>,
+	handoff: Arc<Handoff>,
+}
+
+impl Drop for Stream {
+	fn drop(&mut self) {
+		self.handoff.shutdown();
+	}
+}
+
+impl Stream {
+	fn start(number: usize, screen: Screen, count: usize) -> Self {
+		let (frame_tx, frames) = channel(2);
+		let handoff = Arc::new(Handoff::new());
+
+		let capture = handoff.clone();
+		thread::spawn(move || {
+			if let Err(e) = capture_loop(&capture, screen) {
+				eprintln!("vantage: capture stopped: {e}");
+			}
+			capture.shutdown();
+		});
+
+		let encode = handoff.clone();
+		thread::spawn(move || {
+			let screens = Message::Screens {
+				count: count as u32,
+				showing: number as u32,
+			};
+			if frame_tx.blocking_send(screens).is_ok()
+				&& let Err(e) = encode_loop(&encode, &frame_tx)
+			{
+				eprintln!("vantage: encode stopped: {e}");
+			}
+			encode.shutdown();
+		});
+
+		// Windows only sends a picture when something changes, and nothing might be moving.
+		thread::spawn(nudge_mouse);
+		Self { frames, handoff }
+	}
+}
+
+// The names browsers use for keys.
+fn key_named(name: &str) -> Option<Key> {
+	let mut letters = name.chars();
+	if let (Some(letter), None) = (letters.next(), letters.next()) {
+		return Some(Key::Unicode(letter));
+	}
+	Some(match name {
+		"Shift" => Key::Shift,
+		"Control" => Key::Control,
+		"Alt" => Key::Alt,
+		"Meta" => Key::Meta,
+		"Enter" => Key::Return,
+		"Backspace" => Key::Backspace,
+		"Tab" => Key::Tab,
+		"Escape" => Key::Escape,
+		"Delete" => Key::Delete,
+		"Insert" => Key::Insert,
+		"ArrowUp" => Key::UpArrow,
+		"ArrowDown" => Key::DownArrow,
+		"ArrowLeft" => Key::LeftArrow,
+		"ArrowRight" => Key::RightArrow,
+		"Home" => Key::Home,
+		"End" => Key::End,
+		"PageUp" => Key::PageUp,
+		"PageDown" => Key::PageDown,
+		"CapsLock" => Key::CapsLock,
+		"F1" => Key::F1,
+		"F2" => Key::F2,
+		"F3" => Key::F3,
+		"F4" => Key::F4,
+		"F5" => Key::F5,
+		"F6" => Key::F6,
+		"F7" => Key::F7,
+		"F8" => Key::F8,
+		"F9" => Key::F9,
+		"F10" => Key::F10,
+		"F11" => Key::F11,
+		"F12" => Key::F12,
+		_ => return None,
+	})
+}
+
+fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Token>, showing: &Mutex<Screen>) {
+	let mut enigo = match Enigo::new(&Settings::default()) {
+		Ok(enigo) => enigo,
+		Err(e) => {
+			eprintln!("vantage: enigo init failed: {e}");
+			return;
+		}
+	};
+	while let Ok(token) = input_rx.recv() {
+		// enigo only knows about the main screen.
+		if let Token::MoveMouse(x, y, Coordinate::Abs) = token {
+			let screen = *showing.lock().unwrap();
+			move_mouse(screen.x + x, screen.y + y);
+		} else if let Err(e) = enigo.execute(&token) {
+			eprintln!("vantage: input injection failed: {e}");
+		}
+	}
+}
+
+fn capture_loop(handoff: &Handoff, screen: Screen) -> Result<(), Box<dyn Error>> {
+	if !scap::is_supported() {
+		return Err("screen capture unsupported on this system (needs Windows 10 1903+ for Graphics Capture)".into());
+	}
+	let _on = stay_on();
+
+	let options = Options {
+		fps: TARGET_FPS,
+		show_cursor: true,
+		show_highlight: false,
+		target: screen.target(),
+		output_type: FrameType::BGRAFrame,
+		output_resolution: Resolution::Captured,
+		..Default::default()
+	};
+	let mut capturer = Capturer::build(options)?;
+	capturer.start_capture();
+
+	for _ in 0..WARMUP_FRAMES {
+		capturer.get_next_frame()?;
+	}
+
+	while handoff.running() {
+		let Frame::BGRA(captured) = capturer.get_next_frame()? else {
+			return Err("expected a BGRA frame from the Windows capture engine".into());
+		};
+		handoff.put(CapturedFrame {
+			width: captured.width as u32,
+			height: captured.height as u32,
+			data: captured.data,
+		});
+	}
+
+	capturer.stop_capture();
+	Ok(())
+}
+
+fn encode_loop(handoff: &Handoff, tx: &tokio::sync::mpsc::Sender<Message>) -> Result<(), Box<dyn Error>> {
+	let start = Instant::now();
+
+	let mut encoder = None;
+	let mut last_hash: Option<u64> = None;
+	while let Some(frame) = handoff.take() {
+		let (width, height) = (frame.width, frame.height);
+		if encoder.is_none() && tx.blocking_send(Message::Hello { width, height }).is_err() {
+			break;
+		}
+		let encoder = encoder.get_or_insert_with(|| create_encoder(width, height, TARGET_FPS));
+
+		let hash = frame_hash(&frame.data);
+		if Some(hash) == last_hash {
+			continue;
+		}
+		last_hash = Some(hash);
+
+		let bgra = BgraFrame {
+			width,
+			height,
+			data: &frame.data,
+		};
+		let encoded = encoder.encode(bgra, start.elapsed().as_millis() as u64)?;
+		if !encoded.is_empty() && tx.blocking_send(Message::Frame(encoded)).is_err() {
+			break;
+		}
+	}
+
+	Ok(())
+}
+
+// FNV-1a over every eighth pixel. A change smaller than that can wait for the next one.
+fn frame_hash(bgra: &[u8]) -> u64 {
+	bgra.iter().step_by(32).fold(0xcbf29ce484222325, |hash, &byte| {
+		(hash ^ byte as u64).wrapping_mul(0x100000001b3)
+	})
+}
