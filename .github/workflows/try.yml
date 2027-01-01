@@ -1,0 +1,8 @@
+name: try
+on: [push]
+jobs:
+  capture:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test --release --locked -p vantage-host --lib -- --nocapture

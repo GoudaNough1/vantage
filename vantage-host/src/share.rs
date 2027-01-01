@@ -263,17 +263,21 @@ fn capture_loop(handoff: &Handoff, screen: Screen) -> Result<(), Box<dyn Error>>
 		output_resolution: Resolution::Captured,
 		..Default::default()
 	};
+	println!("TRY target {:?} of {:?}", options.target.is_some(), list_screens());
 	let mut capturer = Capturer::build(options)?;
+	println!("TRY built");
 	capturer.start_capture();
 
-	for _ in 0..WARMUP_FRAMES {
+	for n in 0..WARMUP_FRAMES {
 		capturer.get_next_frame()?;
+		println!("TRY warmup {n}");
 	}
 
 	while handoff.running() {
 		let Frame::BGRA(captured) = capturer.get_next_frame()? else {
 			return Err("expected a BGRA frame from the Windows capture engine".into());
 		};
+		println!("TRY frame");
 		handoff.put(CapturedFrame {
 			width: captured.width as u32,
 			height: captured.height as u32,
@@ -322,4 +326,30 @@ fn frame_hash(bgra: &[u8]) -> u64 {
 	bgra.iter().step_by(32).fold(0xcbf29ce484222325, |hash, &byte| {
 		(hash ^ byte as u64).wrapping_mul(0x100000001b3)
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::time::Duration;
+	use tokio::time::timeout;
+
+	// Needs a desktop to look at, so it won't pass over a plain remote shell.
+	#[tokio::test]
+	async fn an_idle_screen_still_sends_a_picture() {
+		let screens = list_screens();
+		let mut stream = Stream::start(0, screens[0], screens.len());
+		let first_frame = async {
+			loop {
+				match stream.frames.recv().await {
+					Some(Message::Frame(_)) => break,
+					Some(other) => println!("{other:?}"),
+					None => panic!("the screen couldn't be captured"),
+				}
+			}
+		};
+		timeout(Duration::from_secs(15), first_frame)
+			.await
+			.expect("nothing came within 15 seconds");
+	}
 }
