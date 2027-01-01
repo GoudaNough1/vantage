@@ -31,6 +31,7 @@ struct Handoff {
 	slot: Mutex<Option<CapturedFrame>>,
 	ready: Condvar,
 	running: AtomicBool,
+	started: AtomicBool,
 }
 
 impl Handoff {
@@ -39,6 +40,7 @@ impl Handoff {
 			slot: Mutex::new(None),
 			ready: Condvar::new(),
 			running: AtomicBool::new(true),
+			started: AtomicBool::new(false),
 		}
 	}
 
@@ -52,6 +54,7 @@ impl Handoff {
 	}
 
 	fn put(&self, frame: CapturedFrame) {
+		self.started.store(true, Ordering::Relaxed);
 		*self.slot.lock().unwrap() = Some(frame);
 		self.ready.notify_one();
 	}
@@ -182,7 +185,12 @@ impl Stream {
 		});
 
 		// Windows only sends a picture when something changes, and nothing might be moving.
-		thread::spawn(nudge_mouse);
+		let waiting = handoff.clone();
+		thread::spawn(move || {
+			while waiting.running() && !waiting.started.load(Ordering::Relaxed) {
+				nudge_mouse();
+			}
+		});
 		Self { frames, handoff }
 	}
 }
@@ -322,4 +330,30 @@ fn frame_hash(bgra: &[u8]) -> u64 {
 	bgra.iter().step_by(32).fold(0xcbf29ce484222325, |hash, &byte| {
 		(hash ^ byte as u64).wrapping_mul(0x100000001b3)
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::time::Duration;
+	use tokio::time::timeout;
+
+	// Needs a desktop to look at, so it won't pass over a plain remote shell.
+	#[tokio::test]
+	async fn an_idle_screen_still_sends_a_picture() {
+		let screens = list_screens();
+		let mut stream = Stream::start(0, screens[0], screens.len());
+		let first_frame = async {
+			loop {
+				match stream.frames.recv().await {
+					Some(Message::Frame(_)) => break,
+					Some(other) => println!("{other:?}"),
+					None => panic!("the screen couldn't be captured"),
+				}
+			}
+		};
+		timeout(Duration::from_secs(15), first_frame)
+			.await
+			.expect("nothing came within 15 seconds");
+	}
 }

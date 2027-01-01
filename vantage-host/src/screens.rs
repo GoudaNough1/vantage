@@ -98,9 +98,9 @@ fn along(position: i32, size: i32) -> i32 {
 	((i64::from(position) * FARTHEST + last - 1) / last) as i32
 }
 
-/// Moves it one pixel and back a few times. That wakes the screen up and gives Windows something to draw.
+/// Moves it one pixel and back. That wakes the screen up and gives Windows something to draw.
 pub fn nudge_mouse() {
-	for step in [1, -1].repeat(8) {
+	for step in [1, -1] {
 		send_mouse(step, 0, MOUSEEVENTF_MOVE);
 		thread::sleep(Duration::from_millis(50));
 	}
