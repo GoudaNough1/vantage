@@ -33,6 +33,7 @@ const MOST_DEVICES: usize = 20;
 const MAX_MESSAGE: usize = 256 * 1024;
 // A PC that's awake answers in a second or two.
 const PC_ANSWERS: Duration = Duration::from_secs(30);
+const CHECK_STILL_ALLOWED: Duration = Duration::from_secs(5);
 // Long enough to walk over to the PC and say yes.
 const JOIN_WAITS: Duration = Duration::from_secs(10 * 60);
 
@@ -95,7 +96,6 @@ pub struct Site {
 struct Joining {
 	id: String,
 	name: String,
-	pc: bool,
 }
 
 impl Site {
@@ -139,6 +139,17 @@ impl Site {
 	fn session_cookie(&self, device: &str) -> String {
 		let session = format!("{device}|{}", now() + STAY_SIGNED_IN);
 		cookie(SESSION, &seal(&self.signin.key, "session", &session), STAY_SIGNED_IN)
+	}
+
+	/// Returns once either one is taken off the list, like when a phone gets lost while it's connected.
+	async fn until_removed(&self, device: &str, pc: &str) {
+		loop {
+			tokio::time::sleep(CHECK_STILL_ALLOWED).await;
+			let known = self.memory.read().await;
+			if !known.devices.iter().any(|known| known.id == device) || !known.pcs.iter().any(|known| known.id == pc) {
+				return;
+			}
+		}
 	}
 
 	/// The device a session belongs to and when it runs out, even if it already did.
@@ -487,7 +498,7 @@ where
 
 async fn view_pc(
 	State(site): State<Arc<Site>>,
-	_: Owner,
+	owner: Owner,
 	Path(id): Path<String>,
 	socket: WebSocketUpgrade,
 ) -> Result<Response, Refusal> {
@@ -503,7 +514,10 @@ async fn view_pc(
 		let mut room = site.rooms.reserve(&session);
 		let news = json!({"kind": "viewer", "session": session});
 		site.waiting.tell(&site.web, &id, &news).await;
-		room.serve(socket, PC_ANSWERS, || {}).await;
+		tokio::select! {
+			() = room.serve(socket, PC_ANSWERS, || {}) => {}
+			() = site.until_removed(&owner.device, &id) => {}
+		}
 	}))
 }
 
@@ -531,7 +545,6 @@ async fn wait_to_join(site: &Site, socket: axum::extract::ws::WebSocket, name: S
 	let joining = Joining {
 		id: id.clone(),
 		name: name.clone(),
-		pc: pc.is_some(),
 	};
 	site.joining.lock().unwrap().insert(id.clone(), joining);
 	let news = json!({"kind": "join", "id": id, "name": name});

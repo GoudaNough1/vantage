@@ -43,7 +43,6 @@ fn main() {
 fn start() -> Result<()> {
 	let here = env::current_exe()?;
 	let site = site_in(&fs::read(&here)?)
-		.or_else(|| env::var("VANTAGE_SITE").ok())
 		.ok_or_else(|| Error::other("Download Vantage from your own Vantage website, so it knows where to connect."))?;
 
 	let home = data_folder()?;

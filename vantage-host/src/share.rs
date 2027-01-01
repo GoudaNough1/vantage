@@ -3,7 +3,7 @@
 use crate::encoder::{BgraFrame, create_encoder};
 use crate::screens::{Screen, list_screens, move_mouse, nudge_mouse, stay_on, turn_wheel};
 use enigo::agent::{Agent, Token};
-use enigo::{Coordinate, Direction, Enigo, Key, Settings};
+use enigo::{Button, Coordinate, Direction, Enigo, Key, Mouse, Settings};
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -262,6 +262,7 @@ fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Play>, showing: &Mutex<Scree
 			return;
 		}
 	};
+	let mut pressed: Option<Button> = None;
 	while let Ok(play) = input_rx.recv() {
 		match play {
 			Play::Wheel(x, y) => turn_wheel(x, y),
@@ -271,11 +272,20 @@ fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Play>, showing: &Mutex<Scree
 				move_mouse(screen.x + x, screen.y + y);
 			}
 			Play::Token(token) => {
+				match token {
+					Token::Button(button, Direction::Press) => pressed = Some(button),
+					Token::Button(_, Direction::Release) => pressed = None,
+					_ => {}
+				}
 				if let Err(e) = enigo.execute(&token) {
 					eprintln!("vantage: input injection failed: {e}");
 				}
 			}
 		}
+	}
+	// If the connection dropped in the middle of a drag, nobody else is going to let go. enigo does this for keys.
+	if let Some(button) = pressed {
+		let _ = enigo.button(button, Direction::Release);
 	}
 }
 

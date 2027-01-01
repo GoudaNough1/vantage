@@ -139,9 +139,9 @@ mod tests {
 	#[test]
 	fn the_link_has_a_hash_and_never_the_secret() {
 		let site = Site::new("https://my.site/", "ab".repeat(32)).unwrap();
-		let link = site.adding_page("RILEY DT&x");
+		let link = site.adding_page("DESK PC&x");
 		assert!(link.starts_with("https://my.site/#add="));
-		assert!(link.ends_with("&name=RILEYDTx"));
+		assert!(link.ends_with("&name=DESKPCx"));
 		assert!(!link.contains(&site.secret));
 	}
 }

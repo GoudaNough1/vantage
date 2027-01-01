@@ -85,9 +85,10 @@ I build this one step at a time and try each step on real PCs before starting th
 - [x] Speed up the color conversion
 - [x] Encode on the graphics card
 - [x] Pairing code and encryption
-- [ ] A website with Microsoft sign-in, for phones and anywhere else (built and tested, not used for real yet)
-- [ ] Switch between screens (same)
+- [x] A website with Microsoft sign-in, for phones and anywhere else
+- [ ] Switch between screens (built, not tried on a PC with two yet)
 - [ ] Copy and paste between the two
+- [ ] Update itself
 
 Encoding 300 frames at 1080p on my laptop with Intel graphics:
 
