@@ -12,8 +12,8 @@ use windows_sys::Win32::System::Power::{
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-	INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
-	MOUSEINPUT, SendInput,
+	INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_MOVE,
+	MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
 	GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -84,6 +84,7 @@ pub fn move_mouse(x: i32, y: i32) {
 	send_mouse(
 		along(x - left, width),
 		along(y - top, height),
+		0,
 		MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
 	);
 }
@@ -97,19 +98,31 @@ fn along(position: i32, size: i32) -> i32 {
 /// Moves it one pixel and back. That wakes the screen up and gives Windows something to draw.
 pub fn nudge_mouse() {
 	for step in [1, -1] {
-		send_mouse(step, 0, MOUSEEVENTF_MOVE);
+		send_mouse(step, 0, 0, MOUSEEVENTF_MOVE);
 		thread::sleep(Duration::from_millis(50));
 	}
 }
 
-fn send_mouse(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS) {
+/// 120 is one notch. Programs that can't scroll less than that add the small ones up.
+pub fn turn_wheel(x: i32, y: i32) {
+	if x != 0 {
+		send_mouse(0, 0, x, MOUSEEVENTF_HWHEEL);
+	}
+	if y != 0 {
+		// Windows counts away from you as positive, which is up.
+		send_mouse(0, 0, -y, MOUSEEVENTF_WHEEL);
+	}
+}
+
+fn send_mouse(dx: i32, dy: i32, wheel: i32, flags: MOUSE_EVENT_FLAGS) {
 	let input = INPUT {
 		r#type: INPUT_MOUSE,
 		Anonymous: INPUT_0 {
 			mi: MOUSEINPUT {
 				dx,
 				dy,
-				mouseData: 0,
+				// Windows reads this one as signed for the wheel.
+				mouseData: wheel as u32,
 				dwFlags: flags,
 				time: 0,
 				dwExtraInfo: 0,

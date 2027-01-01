@@ -34,6 +34,9 @@ impl Desktop for Pretend {
 		let (read, write) = split(stream);
 		let (mut input, mut output) = accept(read, write, &key).await?;
 		println!("SHARING");
+		if !std::env::args().any(|arg| arg == "old") {
+			output.send(&Message::SmoothScroll).await?;
+		}
 		let showing = Arc::new(AtomicU32::new(0));
 		let wanted = showing.clone();
 		let listen = async move {
@@ -92,7 +95,7 @@ fn draw(width: usize, height: usize, color: [u8; 3], frame: usize) -> Vec<u8> {
 #[tokio::main]
 async fn main() {
 	let args: Vec<String> = std::env::args().skip(1).collect();
-	let [site, name, folder] = args.as_slice() else {
+	let [site, name, folder, ..] = args.as_slice() else {
 		panic!("needs the website, a name and a folder");
 	};
 	let files = Files::new(folder.into()).unwrap();

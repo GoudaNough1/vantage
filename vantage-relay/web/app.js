@@ -2,6 +2,7 @@ import { openConnection, socketTo } from './connection.js';
 import { key, show, typed } from './messages.js';
 import { askToJoin, keyFor, letIn, openLine, ringId, saveRing, savedRing } from './ring.js';
 import { Screen } from './screen.js';
+import { Scroller } from './scroll.js';
 import { listenForTouch } from './touch.js';
 
 const $ = (id) => document.getElementById(id);
@@ -23,6 +24,7 @@ const held = new Set();
 const shortcut = new Set();
 
 const send = (message) => connection?.send(message);
+const scroller = new Scroller(send);
 const screen = new Screen($('stage'), $('screen'), (problem) => leave(problem));
 
 // === The website ===
@@ -235,11 +237,13 @@ async function start(pc) {
 	$('status').hidden = false;
 	$('status').textContent = `Connecting to ${pc.name}.`;
 	showScreens({ count: 1, showing: 0 });
+	scroller.smooth = false;
 	connection = openConnection(pc.id, keyFor(savedRing(), pc.id), {
 		onReady: () => ($('status').textContent = `Waiting for ${pc.name}'s screen.`),
 		onMessage: (message) => {
 			if (message.kind === 'hello') screen.resize(message.width, message.height);
 			if (message.kind === 'screens') showScreens(message);
+			if (message.kind === 'smoothScroll') scroller.smooth = true;
 			if (message.kind === 'frame') {
 				$('status').hidden = true;
 				screen.play(message.data);
@@ -256,6 +260,7 @@ function leave(problem) {
 	closing?.close();
 	if ($('session').hidden) return;
 	screen.stop();
+	scroller.reset();
 	wakeLock?.release();
 	wakeLock = null;
 	held.clear();
@@ -383,7 +388,7 @@ $('reset').onclick = async () => {
 	await change('/api/reset', 'POST');
 };
 
-listenForTouch($('stage'), screen, send, () => dragging);
+listenForTouch($('stage'), screen, send, scroller, () => dragging);
 new ResizeObserver(() => (screen.zoomed ? screen.place() : screen.fit())).observe($('stage'));
 window.addEventListener('pagehide', () => leave(null));
 window.addEventListener('pointerdown', () => (lastTouched = Date.now()));

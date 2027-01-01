@@ -20,7 +20,7 @@ It gives you an address. From there:
 
 The first time on a new device, one of your PCs asks if it's you, and both show a number. Say yes if the numbers match. After that you just sign in. Somebody who gets into your Microsoft account still can't get into your PCs without that step.
 
-On a phone, tap to click, hold for a right click, slide one finger to scroll and pinch to zoom. Turn on Drag to move a window or select text.
+On a phone, tap to click, hold for a right click, slide one finger to scroll and pinch to zoom. Once you're zoomed in, one finger moves around and two fingers scroll. Turn on Drag to move a window or select text.
 
 Some things to know:
 

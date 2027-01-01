@@ -2,7 +2,7 @@
 // The numbers are positions in those Rust enums, so they have to change together.
 import { joinBytes } from './noise.js';
 
-const MESSAGE = { hello: 0, frame: 1, input: 2, key: 3, screens: 4, show: 5 };
+const MESSAGE = { hello: 0, frame: 1, input: 2, key: 3, screens: 4, show: 5, wheel: 6, smoothScroll: 7 };
 const TOKEN = { text: 0, button: 3, move: 4, scroll: 5 };
 const BUTTON = { left: 0, middle: 1, right: 2 };
 const AXIS = { horizontal: 0, vertical: 1 };
@@ -33,6 +33,8 @@ export const key = (name, down) => joinBytes(number(MESSAGE.key), text(name), Ui
 
 export const show = (screen) => joinBytes(number(MESSAGE.show), number(screen));
 
+export const wheel = (x, y) => joinBytes(number(MESSAGE.wheel), signed(x), signed(y));
+
 export function readMessage(bytes) {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
 	let at = 0;
@@ -56,6 +58,7 @@ export function readMessage(bytes) {
 		return { kind: 'frame', data: bytes.subarray(at, at + length) };
 	}
 	if (kind === MESSAGE.screens) return { kind: 'screens', count: next(), showing: next() };
+	if (kind === MESSAGE.smoothScroll) return { kind: 'smoothScroll' };
 	return { kind: 'other' };
 }
 

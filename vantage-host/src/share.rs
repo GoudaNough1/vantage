@@ -1,7 +1,7 @@
 //! Shares this PC's screen with one viewer, and plays their mouse and keyboard.
 
 use crate::encoder::{BgraFrame, create_encoder};
-use crate::screens::{Screen, list_screens, move_mouse, nudge_mouse, stay_on};
+use crate::screens::{Screen, list_screens, move_mouse, nudge_mouse, stay_on, turn_wheel};
 use enigo::agent::{Agent, Token};
 use enigo::{Coordinate, Direction, Enigo, Key, Settings};
 use std::error::Error;
@@ -90,13 +90,14 @@ where
 	W: AsyncWrite + Unpin,
 {
 	let (mut viewer_input, mut viewer_output) = accept(read, write, key).await?;
+	viewer_output.send(&Message::SmoothScroll).await?;
 	let screens = list_screens();
 	let first = *screens
 		.first()
 		.ok_or_else(|| std::io::Error::other("this PC has no screen"))?;
 
 	let showing = Arc::new(Mutex::new(first));
-	let (input_tx, input_rx) = std::sync::mpsc::channel::<Token>();
+	let (input_tx, input_rx) = std::sync::mpsc::channel::<Play>();
 	let injected = showing.clone();
 	thread::spawn(move || inject_loop(&input_rx, &injected));
 
@@ -104,11 +105,12 @@ where
 	let (wanted_tx, mut wanted) = channel(4);
 	let reader = tokio::spawn(async move {
 		while let Ok(message) = viewer_input.receive().await {
-			let token = match message {
-				Message::Input(token) => Some(token),
+			let play = match message {
+				Message::Input(token) => Some(Play::Token(token)),
+				Message::Wheel { x, y } => Some(Play::Wheel(x, y)),
 				Message::Key { name, down } => key_named(&name).map(|key| {
 					let direction = if down { Direction::Press } else { Direction::Release };
-					Token::Key(key, direction)
+					Play::Token(Token::Key(key, direction))
 				}),
 				Message::Show(screen) => {
 					let _ = wanted_tx.send(screen as usize).await;
@@ -116,8 +118,8 @@ where
 				}
 				_ => None,
 			};
-			if let Some(token) = token
-				&& input_tx.send(token).is_err()
+			if let Some(play) = play
+				&& input_tx.send(play).is_err()
 			{
 				break;
 			}
@@ -247,7 +249,12 @@ fn key_named(name: &str) -> Option<Key> {
 	})
 }
 
-fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Token>, showing: &Mutex<Screen>) {
+enum Play {
+	Token(Token),
+	Wheel(i32, i32),
+}
+
+fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Play>, showing: &Mutex<Screen>) {
 	let mut enigo = match Enigo::new(&Settings::default()) {
 		Ok(enigo) => enigo,
 		Err(e) => {
@@ -255,13 +262,19 @@ fn inject_loop(input_rx: &std::sync::mpsc::Receiver<Token>, showing: &Mutex<Scre
 			return;
 		}
 	};
-	while let Ok(token) = input_rx.recv() {
-		// enigo only knows about the main screen.
-		if let Token::MoveMouse(x, y, Coordinate::Abs) = token {
-			let screen = *showing.lock().unwrap();
-			move_mouse(screen.x + x, screen.y + y);
-		} else if let Err(e) = enigo.execute(&token) {
-			eprintln!("vantage: input injection failed: {e}");
+	while let Ok(play) = input_rx.recv() {
+		match play {
+			Play::Wheel(x, y) => turn_wheel(x, y),
+			// enigo only knows about the main screen.
+			Play::Token(Token::MoveMouse(x, y, Coordinate::Abs)) => {
+				let screen = *showing.lock().unwrap();
+				move_mouse(screen.x + x, screen.y + y);
+			}
+			Play::Token(token) => {
+				if let Err(e) = enigo.execute(&token) {
+					eprintln!("vantage: input injection failed: {e}");
+				}
+			}
 		}
 	}
 }

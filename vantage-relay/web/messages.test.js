@@ -1,7 +1,7 @@
 // vantage-core/src/lib.rs checks the same bytes on the Rust side.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { button, key, moved, readFrame, readMessage, scrolled, show, typed } from './messages.js';
+import { button, key, moved, readFrame, readMessage, scrolled, show, typed, wheel } from './messages.js';
 import { Records } from './noise.js';
 
 const bytes = (...values) => Uint8Array.from(values);
@@ -14,12 +14,14 @@ test('input is the same bytes Rust makes', () => {
 	assert.deepEqual(scrolled(-2), bytes(2, 5, 3, 1));
 	assert.deepEqual(key('Tab', true), bytes(3, 3, 84, 97, 98, 1));
 	assert.deepEqual(show(1), bytes(5, 1));
+	assert.deepEqual(wheel(0, -30), bytes(6, 0, 59));
 });
 
 test('reads what the PC sends', () => {
 	assert.deepEqual(readMessage(bytes(0, 251, 0, 10, 200)), { kind: 'hello', width: 2560, height: 200 });
 	assert.deepEqual(readMessage(bytes(1, 2, 7, 8)).data, bytes(7, 8));
 	assert.deepEqual(readMessage(bytes(4, 2, 1)), { kind: 'screens', count: 2, showing: 1 });
+	assert.deepEqual(readMessage(bytes(7)), { kind: 'smoothScroll' });
 });
 
 test('finds the codec and the first whole picture', () => {

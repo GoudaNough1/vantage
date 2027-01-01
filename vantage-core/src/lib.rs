@@ -30,6 +30,13 @@ pub enum Message {
 		showing: u32,
 	},
 	Show(u32),
+	/// Scrolling in Windows' own units, 120 to a notch. Down and right are positive.
+	Wheel {
+		x: i32,
+		y: i32,
+	},
+	/// Sent first by a PC that understands Wheel. An older one would hang up on it.
+	SmoothScroll,
 }
 
 /// Both programs can be started with a double-click, and Windows closes that window as soon as they end.
@@ -78,6 +85,8 @@ mod tests {
 			(Message::Frame(vec![7, 8]), vec![1, 2, 7, 8]),
 			(Message::Screens { count: 2, showing: 1 }, vec![4, 2, 1]),
 			(Message::Show(1), vec![5, 1]),
+			(Message::Wheel { x: 0, y: -30 }, vec![6, 0, 59]),
+			(Message::SmoothScroll, vec![7]),
 		];
 		for (message, bytes) in checks {
 			let encoded = bincode::serde::encode_to_vec(&message, bincode::config::standard()).unwrap();
