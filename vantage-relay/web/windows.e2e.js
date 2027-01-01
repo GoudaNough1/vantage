@@ -29,14 +29,19 @@ const WIN32 = `Add-Type -Namespace W -Name U -MemberDefinition '
 [DllImport("user32.dll")] public static extern IntPtr PostMessage(IntPtr h, int m, IntPtr w, IntPtr l);
 ';`;
 
-// Says yes to the question Vantage has on the screen, and returns what it asked.
+// What the box Vantage has on the screen says. PowerShell turns a plain $null into an empty title.
+const READ_BOX = `${WIN32}
+$box = [W.U]::FindWindow('#32770', 'Vantage'); if ($box -eq [IntPtr]::Zero) { exit }
+$text = New-Object Text.StringBuilder 500; $label = [IntPtr]::Zero
+do {
+	$label = [W.U]::FindWindowEx($box, $label, 'Static', [NullString]::Value)
+	[void][W.U]::GetWindowText($label, $text, 500)
+} while ($label -ne [IntPtr]::Zero -and $text.Length -eq 0)
+$text.ToString() -replace '\\s+', ' '`;
+
 const sayYes = () =>
 	until('Windows asked a question', () =>
-		powershell(`${WIN32}
-$box = [W.U]::FindWindow('#32770', 'Vantage'); if ($box -eq 0) { exit }
-$text = New-Object Text.StringBuilder 500; $label = [IntPtr]::Zero
-do { $label = [W.U]::FindWindowEx($box, $label, 'Static', $null); [void][W.U]::GetWindowText($label, $text, 500) } while ($label -ne 0 -and $text.Length -eq 0)
-$text.ToString() -replace '\\s+', ' '
+		powershell(`${READ_BOX}
 [void][W.U]::PostMessage($box, 0x111, [IntPtr]6, [IntPtr]::Zero)
 while ([W.U]::FindWindow('#32770', 'Vantage') -eq $box) { Start-Sleep -Milliseconds 50 }`),
 	);
@@ -115,16 +120,16 @@ try {
 	await page.click('summary');
 	await page.click('#known li:has-text("RUNNER") button');
 	assert.match(
-		await until('the PC says it was removed', () =>
-			powershell(`${WIN32}
-$box = [W.U]::FindWindow('#32770', 'Vantage'); if ($box -eq 0) { exit }
-$text = New-Object Text.StringBuilder 500; $label = [IntPtr]::Zero
-do { $label = [W.U]::FindWindowEx($box, $label, 'Static', $null); [void][W.U]::GetWindowText($label, $text, 500) } while ($label -ne 0 -and $text.Length -eq 0)
-$text.ToString()`),
-		),
+		await until('the PC says it was removed', () => powershell(READ_BOX)),
 		/taken off your list/,
 	);
 	console.log('everything worked');
+} catch (error) {
+	for (const page of browser.contexts().flatMap((context) => context.pages())) {
+		console.log('the page says:', (await page.locator('body').innerText()).replace(/\s+/g, ' '));
+	}
+	console.log('the box says:', powershell(READ_BOX));
+	throw error;
 } finally {
 	await browser.close();
 	azure.kill();
